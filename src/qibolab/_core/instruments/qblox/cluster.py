@@ -7,6 +7,7 @@ from itertools import groupby
 from typing import cast
 
 import qblox_instruments as qblox
+import scipy.constants
 from qblox_instruments.qcodes_drivers.module import Module
 from qcodes.instrument import find_or_create_instrument
 
@@ -16,6 +17,8 @@ from qibolab._core.components import (
     DcChannel,
     DcConfig,
     IqChannel,
+    IqConfig,
+    OscillatorConfig,
 )
 from qibolab._core.execution_parameters import (
     AcquisitionType,
@@ -43,6 +46,8 @@ from .utils import (
 )
 from .validate import (
     assert_channels_exclusion,
+    validate_raw_duration,
+    validate_raw_options,
     validate_sequence,
 )
 
@@ -51,36 +56,22 @@ logger = logging.getLogger(__name__)
 
 __all__ = ["Cluster"]
 
-SAMPLING_RATE = 1
+SAMPLING_RATE = 1  # GS/s
 
 
 def _compute_duration(
     ps: PulseSequence,
     sweepers: list[ParallelSweepers],
     options: ExecutionParameters,
-    configs: Configs,
 ) -> float:
-    """Compute the total program duration including time of flight and
-    synchronization waiting time.
-    """
-
-    # TODO: include the time of flight calculation at the level of
-    # Platform.execute rather than in the qblox driver. This will require
-    # propagating the changes also to qibocal.
-    time_of_flight = max(
-        [time_of_flights(configs)[ch[0]] for ch in ps if hasattr(ch[1], "acquisition")],
-        default=0.0,
-    )
+    """Compute the total program duration including synchronization waiting time."""
 
     # TODO: wait_sync duration is determined as explained in this comment
     # https://github.com/qiboteam/qibolab/pull/1389#issuecomment-3884129213.
     # It should be checked with Qblox if the sync time can indeed be of the
     # order of 900 ns.
     wait_sync_duration = 900
-    duration = options.estimate_duration(
-        [ps], sweepers, time_of_flight + wait_sync_duration
-    )
-    return duration
+    return options.estimate_duration([ps], sweepers, wait_sync_duration)
 
 
 def _add_time_of_flight(sequence: PulseSequence, configs: Configs) -> PulseSequence:
@@ -108,13 +99,9 @@ def _batch_sequences(
 ) -> list[PulseSequence]:
     batched_seqs = (
         batch_sequences_by_cluster_memory_limits(
-            sequences,
-            sweepers,
-            options,
-            qcm_channels,
-            qrm_channels,
+            sequences, sweepers, options, qcm_channels, qrm_channels
         )
-        if options.averaging_mode.average
+        if options.acquisition_type is not AcquisitionType.RAW
         else sequences
     )
     return [_add_time_of_flight(b, configs).align_to_delays() for b in batched_seqs]
@@ -156,6 +143,8 @@ class Cluster(Controller):
     https://docs.qblox.com/en/main/getting_started/setup.html#connecting-to-multiple-instruments
     """
     _cluster: qblox.Cluster | None = None
+    _applied_seqcfgs: dict[SlotId, dict[int, config.SequencerConfig]] | None = None
+    """Sequencer configurations applied on the hardware, ``None`` if unknown."""
 
     @property
     def cluster(self) -> qblox.Cluster:
@@ -179,6 +168,7 @@ class Cluster(Controller):
     def reset(self) -> None:
         """Reset cluster parameters."""
         assert self._cluster is not None
+        self._applied_seqcfgs = None
         self._cluster.reset()
 
     def connect(self) -> None:
@@ -202,6 +192,8 @@ class Cluster(Controller):
             module.stop_sequencer()
         self._cluster.close()
         self._cluster = None
+        self.__dict__.pop("_modules", None)
+        self._applied_seqcfgs = None
 
     def _set_dc_offsets_to_0(self) -> None:
         flux_slot_to_ports: dict[SlotId, set[int]] = defaultdict(set)
@@ -226,15 +218,16 @@ class Cluster(Controller):
     ) -> dict[PulseId, Result]:
         """Execute the given experiment."""
 
+        validate_raw_options(options, sweepers)
+        validate_raw_duration(sequences, options)
         self.reset()
 
         processed_sequences, phase_sweeper_present = _merge_phases_if_no_phase_sweeper(
             sweepers, sequences
         )
 
-        # If acquisition is cyclic (averaging over shots on hardware), we combine as
-        # many sequences as possible in a single batch, according to the cluster
-        # memory limits.
+        # We combine as many sequences as possible in a single batch, according to the
+        # cluster memory limits (shots are further split by batch_shots if needed).
         qrm_slots = {
             slot for slot, module in self._modules.items() if module.is_qrm_type
         }
@@ -244,10 +237,6 @@ class Cluster(Controller):
             if PortAddress.from_path(channelobj.path).slot in qrm_slots
         }
         qcm_channels = set(self.channels) - qrm_channels
-        batched_seqs = _batch_sequences(
-            processed_sequences, sweepers, options, qcm_channels, qrm_channels, configs
-        )
-
         sweepers_ = normalize_sweepers(
             sweepers,
             lo_configs(self._los, configs),
@@ -258,15 +247,26 @@ class Cluster(Controller):
             },
         )
 
+        batched_seqs = _batch_sequences(
+            processed_sequences, sweepers_, options, qcm_channels, qrm_channels, configs
+        )
+
         # configure the modules
         _module_configs = self._configure_modules(configs)
+
+        # compute intermediate values for the experiment, such as expected frequencies
+        ifs_dict = (
+            self._ifs(configs)
+            if options.acquisition_type is AcquisitionType.RAW
+            else {}
+        )
 
         # Execute each batch sequentially, and concatenate results
         log = Logger(configs)
         results = {}
         for ps in batched_seqs:
             psres = []
-            for shots in batch_shots(ps, sweepers, options):
+            for shots in batch_shots(ps, sweepers_, options):
                 options_ = options.model_copy(update={"nshots": shots})
 
                 # first compile pulses and sweepers into Qblox sequences
@@ -281,21 +281,27 @@ class Cluster(Controller):
 
                 for channelid, seq in sequences_.items():
                     slot = PortAddress.from_path(self.channels[channelid].path).slot
-                    validate_sequence(seq, self._modules[slot].is_qrm_type)
+                    validate_sequence(
+                        sequence=seq,
+                        is_qrm=self._modules[slot].is_qrm_type,
+                        acquisition_type=options_.acquisition_type,
+                    )
 
                 log.sequences(sequences_)
 
                 # then configure sequencers (including sequences upload)
-                self._disconnect_and_desync_sequencers()
-                sequencers, _sequencer_configs = self._configure_sequencers(
-                    configs=configs,
-                    acquisition=options_.acquisition_type,
-                    sequences=sequences_,
+                sequencers, _sequencer_configs, acquisition_sequencers = (
+                    self._configure_sequencers(
+                        configs=configs,
+                        acquisition=options_.acquisition_type,
+                        sequences=sequences_,
+                    )
                 )
+                self._enable_raw_acquisition(acquisition_sequencers)
                 log.status(self.cluster, sequencers)
 
                 # finally execute the experiment, and fetch results
-                duration = _compute_duration(ps, sweepers_, options_, configs)
+                duration = _compute_duration(ps, sweepers_, options_)
                 logger.info(f"Qblox expected execution time: {duration:.3f} s")
                 data = self._execute(
                     sequencers, sequences_, duration, options_.acquisition_type
@@ -303,13 +309,19 @@ class Cluster(Controller):
                 log.data(data)
 
                 # process raw results to adhere to standard format
-                lengths = integration_lengths(sequences_, sequencers, self._modules)
+                lengths = (
+                    integration_lengths(sequences_, sequencers, self._modules)
+                    if options_.acquisition_type is AcquisitionType.INTEGRATION
+                    else {}
+                )
                 psres.append(
                     extract(
-                        data,
-                        lengths,
-                        options_.acquisition_type,
-                        options_.results_shape(sweepers_),
+                        acquired_data=data,
+                        lengths=lengths,
+                        acquisition=options_.acquisition_type,
+                        shape=options_.results_shape(sweepers_),
+                        sampling_rate=self.sampling_rate * scipy.constants.giga,
+                        frequencies=ifs_dict,
                     )
                 )
 
@@ -317,11 +329,12 @@ class Cluster(Controller):
             results |= concat_shots(psres, options)
         return results
 
-    def _disconnect_and_desync_sequencers(self) -> None:
+    def _disconnect_and_desync_sequencers(self, slots: set[SlotId]) -> None:
         """Clear the relevant module settings before applying a new sequence."""
         # see FAQ in docs for disconnect_outputs() and disconnect_inputs()
         # https://docs.qblox.com/en/v2025.12.0/products/qblox_instruments/faq.html
-        for module in self._modules.values():
+        for slot in slots:
+            module = self._modules[slot]
             # Disconnect outputs because `SequencerConfig.apply` creates new connections
             # between the indexed sequencer and various inputs/outputs. Existing
             # connections would otherwise cause the operation to fail.
@@ -356,6 +369,8 @@ class Cluster(Controller):
                 is_qcm_non_rf_type=module.is_qcm_type and not module.is_rf_type,
             )
             modcfg.apply(module)
+        # `ModuleConfig.apply` disconnects all sequencers
+        self._applied_seqcfgs = None
         return modcfgs
 
     def _configure_sequencers(
@@ -363,11 +378,15 @@ class Cluster(Controller):
         configs: Configs,
         acquisition: AcquisitionType = AcquisitionType.INTEGRATION,
         sequences: dict[ChannelId, Q1Sequence] | None = None,
-    ) -> tuple[SequencerMap, dict[SlotId, dict[int, config.SequencerConfig]]]:
+    ) -> tuple[
+        SequencerMap,
+        dict[SlotId, dict[int, config.SequencerConfig]],
+        dict[SlotId, list[int]],
+    ]:
         """Configure sequencers.
 
-        The return value consists of the association map from channels to sequencers,
-        for each module. And the sequencer configurations.
+        Returns the channel-to-sequencer map, sequencer configurations grouped by
+        module slot, and acquisition sequencer indices grouped by module slot.
 
         For configuration testing purpose, it is possible to also configure sequencers
         with no sequence provided. In which case, it will attempt to assign sequencers
@@ -377,12 +396,21 @@ class Cluster(Controller):
         (:attr:`AcquisitionType.INTEGRATION`). The only true alternative to this value
         is :attr:`AcquisitionType.RAW`, since further configurations are required to
         operate in scope mode.
+
+        Modules with unchanged active sequencers only get the changed parameters.
+
+        Acquisition sequencers are relevant in :attr:`AcquisitionType.RAW` mode and are
+        necessary to trigger raw data acquisition in qblox modules. If there is more
+        than 1 acquisition sequencer in the same module the driver returns an error to
+        satisfy Qblox hardware constraints.
+        See https://docs.qblox.com/en/main/products/qblox_instruments/tutorials/QRM/030_scope_acquisition.html
         """
         sequencers = defaultdict(dict)
+        acquisition_sequencers = defaultdict(list)
         exec_mode = sequences is not None
         sequences_ = defaultdict(lambda: None, sequences if exec_mode else {})
 
-        seqcfgs = {}
+        seqcfgs: dict[SlotId, dict[int, config.SequencerConfig]] = {}
         for slot, chs in self._channels_by_module.items():
             module = self._modules[slot]
 
@@ -390,11 +418,8 @@ class Cluster(Controller):
             # not be outnumbered
             assert len(module.sequencers) >= len(chs)
 
-            # configure all sequencers, and store association to channels
             seqcfgs[slot] = {}
-            for idx, ((ch, address), sequencer) in enumerate(
-                zip(chs, module.sequencers)
-            ):
+            for idx, (ch, address) in enumerate(chs):
                 # Only configure and register sequencer for active channels. For passive
                 # channels the sequencer operations are not relevant, e.g. a flux
                 # channel with no registered pulse will still set an offset, but this
@@ -404,7 +429,16 @@ class Cluster(Controller):
                 if exec_mode and ch not in sequences:
                     continue
 
-                seqcfg = seqcfgs[slot][idx] = config.SequencerConfig.build(
+                if address.input and acquisition is AcquisitionType.RAW:
+                    acquisition_sequencers[slot].append(idx)
+                    if len(acquisition_sequencers[slot]) > 1:
+                        raise ValueError(
+                            "RAW acquisition supports only one acquisition sequencer per "
+                            f"module, but module in slot {slot} has {len(acquisition_sequencers[slot])}: "
+                            f"{acquisition_sequencers[slot]}."
+                        )
+
+                seqcfgs[slot][idx] = config.SequencerConfig.build(
                     address,
                     ch,
                     self.channels,
@@ -413,11 +447,36 @@ class Cluster(Controller):
                     module.is_rf_type,
                     sequence=sequences_[ch],
                 )
-                seqcfg.apply(sequencer)
+
                 # populate channel-to-sequencer mapping
                 sequencers[slot][ch] = idx
 
-        return sequencers, seqcfgs
+        # Reconnect a module only if its active sequencers changed or the hardware
+        # state is unknown
+        applied_seqcfgs = self._applied_seqcfgs
+        stale = (
+            set(self._modules)
+            if applied_seqcfgs is None
+            else {
+                slot
+                for slot in seqcfgs.keys() | applied_seqcfgs.keys()
+                if seqcfgs.get(slot, {}).keys() != applied_seqcfgs.get(slot, {}).keys()
+            }
+        )
+        self._disconnect_and_desync_sequencers(stale)
+
+        for slot, cfgs in seqcfgs.items():
+            old = (
+                {}
+                if applied_seqcfgs is None or slot in stale
+                else applied_seqcfgs[slot]
+            )
+            module = self._modules[slot]
+            for idx, seqcfg in cfgs.items():
+                seqcfg.apply(module.sequencers[idx], old.get(idx))
+        self._applied_seqcfgs = seqcfgs
+
+        return sequencers, seqcfgs, acquisition_sequencers
 
     def configure(
         self,
@@ -430,10 +489,26 @@ class Cluster(Controller):
             Use `configure_sequencers` and/or `_configure_modules` instead.
         """
         modules_configs = self._configure_modules(configs)
-        sequencers, seqcfgs = self._configure_sequencers(
+        sequencers, seqcfgs, acq_sequencers = self._configure_sequencers(
             configs, acquisition, sequences
         )
+        self._enable_raw_acquisition(acq_sequencers)
         return sequencers, ClusterConfigs(modules=modules_configs, sequencers=seqcfgs)
+
+    def _enable_raw_acquisition(self, acq_sequencers: dict[SlotId, list[int]]) -> None:
+        """Select the scope acquisition sequencer on modules with RAW inputs.
+
+        Scope acquisition is module-wide, thus at most one sequencer per module can be
+        selected.
+        Scope averaging is instead enabled on all QRM modules by the
+        :class:`config.ModuleConfig` defaults, such that RAW traces are averaged over
+        shots in hardware. Since the scope memory can not retain a separate trace per
+        shot, RAW acquisition is restricted to averaged modes, i.e. single-shot
+        averaging is rejected (cf. :func:`validate.validate_raw_options`).
+        """
+
+        for slot, seq_indices in acq_sequencers.items():
+            self._modules[slot].scope_acq_sequencer_select(seq_indices[0])
 
     def _execute(
         self,
@@ -486,7 +561,7 @@ class Cluster(Controller):
 
         return acquisitions
 
-    @property
+    @cached_property
     def _modules(self) -> dict[SlotId, Module]:
         """Retrieve slot to module object mapping."""
         return {mod.slot_idx: mod for mod in self.cluster.modules if mod.present()}
@@ -555,3 +630,22 @@ class Cluster(Controller):
             )
             if mix is not None
         }
+
+    def _ifs(self, configs: Configs) -> dict[ChannelId, float]:
+        """Compute the intermediate frequencies for demodulation.
+
+        IFs are computed in Hz.
+        """
+        frequencies = {}
+
+        channels = self.channels
+        los = self._los
+        for ch, channel in channels.items():
+            if not isinstance(channel, AcquisitionChannel) or channel.probe is None:
+                continue
+
+            probe = channel.probe
+            lo = los.get(ch)
+            lo_freq = cast(OscillatorConfig, configs[lo]).frequency if lo else 0.0
+            frequencies[ch] = cast(IqConfig, configs[probe]).frequency - lo_freq
+        return frequencies

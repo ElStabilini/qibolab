@@ -1,73 +1,31 @@
-import qblox_instruments
-
+from qibolab._core.execution_parameters import (
+    AcquisitionType,
+    ExecutionParameters,
+    default,
+)
 from qibolab._core.identifier import ChannelId
+from qibolab._core.pulses import Acquisition as AcquisitionPulse
+from qibolab._core.pulses import Readout
 from qibolab._core.sequence import PulseSequence
+from qibolab._core.sweeper import ParallelSweepers
 
+from .limits import (
+    ACQUISITION_MEMORY,
+    ACQUISITION_NUMBER,
+    QCM_INSTRUCTION_MEMORY,
+    QRM_INSTRUCTION_MEMORY,
+    SCOPE_MEMORY,
+    WAVEFORM_MEMORY,
+    WAVEFORM_NUMBER,
+    WEIGHT_MEMORY,
+    WEIGHT_NUMBER,
+)
 from .q1asm.ast_ import Line
 from .sequence.acquisition import Acquisition, Weight
 from .sequence.sequence import Q1Sequence
 from .sequence.waveforms import Waveform
 
 __all__ = []
-
-WAVEFORM_MEMORY = 2**14
-"""Maximum waveform memory available.
-
-https://docs.qblox.com/en/v0.16.0/cluster/q1_sequence_processor.html#waveform-memory
-"""
-WAVEFORM_NUMBER = 2**10
-"""Maximum number of waveforms available.
-
-https://docs.qblox.com/en/v0.16.0/cluster/q1_sequence_processor.html#waveform-memory
-"""
-
-QCM_INSTRUCTION_MEMORY = 2**14
-QRM_INSTRUCTION_MEMORY = 12288
-"""Maximum number of instructions per program for the QCM and QRM modules.
-
-https://docs.qblox.com/en/v0.16.0/cluster/q1_sequence_processor.html#instruction-memory
-"""
-
-
-WEIGHT_MEMORY = 2**14
-"""Maximum waveform memory available.
-
-https://docs.qblox.com/en/v0.16.0/cluster/q1_sequence_processor.html#integrator
-"""
-WEIGHT_NUMBER = 2**5
-"""Maximum number of weights available.
-
-https://docs.qblox.com/en/v0.16.0/cluster/q1_sequence_processor.html#weight-memory
-"""
-
-if qblox_instruments.__version__ >= "1.0.0":
-    ACQUISITION_MEMORY = 3e6
-else:
-    ACQUISITION_MEMORY = 2**17
-"""Maximum acquisition memory available.
-
-..note::
-    Here the qblox instruments version is used as a proxy for the check if the cluster
-    firmware >= 0.13.0, which due to the dependency requirements is an equivalent
-    condition.
-
-https://docs.qblox.com/en/v0.16.0/cluster/q1_sequence_processor.html
-https://docs.qblox.com/en/main/releases.html#new-features
-"""
-
-ACQUISITION_NUMBER = 2**5
-"""Maximum number of acquisitions available.
-
-https://docs.qblox.com/en/v0.16.0/cluster/q1_sequence_processor.html#:~:text=Square%20Weight%20Acquisitions
-"""
-
-# There are used for the batching in cluster.py
-cluster_memory_limits = {
-    "acq_memory": ACQUISITION_MEMORY,
-    "acq_number": ACQUISITION_NUMBER,
-    "qcm_lines": QCM_INSTRUCTION_MEMORY,
-    "qrm_lines": QRM_INSTRUCTION_MEMORY,
-}
 
 
 def assert_channels_exclusion(ps: PulseSequence, excluded: set[ChannelId]) -> None:
@@ -111,9 +69,86 @@ def assert_instruction_memory(lines: list[Line], is_qrm: bool) -> None:
     assert len(lines) <= mem
 
 
-def validate_sequence(sequence: Q1Sequence, is_qrm: bool) -> None:
-    """Validate sequence elements."""
+def validate_raw_acquisitions(
+    sequence: Q1Sequence, acquisition_type: AcquisitionType
+) -> None:
+    """Ensure each sequencer performs no more than one RAW acquisition per run.
+
+    A run may perform multiple scope acquisitions if they are assigned to
+    different sequencers. Because a sequencer cannot acquire more than once per
+    run, RAW sequences are not batched; batching could place multiple
+    acquisitions on the same sequencer and violate this constraint.
+    """
+    if acquisition_type is not AcquisitionType.RAW:
+        return
+
+    n_acquisitions = len(sequence.acquisitions)
+    if n_acquisitions > 1:
+        raise ValueError(
+            "RAW acquisition supports at most one acquisition pulse per "
+            f"sequencer: {n_acquisitions}."
+        )
+
+
+def validate_sequence(
+    sequence: Q1Sequence, is_qrm: bool, acquisition_type: AcquisitionType
+) -> None:
+    """Validate sequence memory limits and RAW acquisition constraints."""
     assert_instruction_memory(sequence.program.lines, is_qrm)
     assert_acquisition_memory(list(sequence.acquisitions.values()))
     assert_waveform_memory(list(sequence.waveforms.values()))
     assert_weight_memory(list(sequence.weights.values()))
+    validate_raw_acquisitions(sequence, acquisition_type)
+
+
+def validate_raw_options(
+    options: ExecutionParameters, sweepers: list[ParallelSweepers]
+) -> None:
+    """Reject RAW sweepers and averaging modes that exceed Qblox scope limits.
+
+    RAW acquisition supports neither sweepers nor single-shot averaging: the scope
+    memory cannot retain a separate trace for every shot or sweep point. Any averaged
+    mode is accepted, since the Qblox driver executes ``SEQUENTIAL`` and ``CYCLIC``
+    identically (a single hardware-averaged trace).
+    """
+    if options.acquisition_type is not AcquisitionType.RAW:
+        return
+
+    if any(sweepers):
+        raise ValueError("RAW acquisition does not support sweepers.")
+
+    if not options.averaging_mode.average:
+        # Qblox scope memory cannot retain a separate RAW trace for every shot.
+        raise NotImplementedError(
+            "Qblox RAW acquisition requires an averaged AveragingMode because of "
+            "scope acquisition memory limits; AveragingMode.SINGLESHOT is not "
+            "supported."
+        )
+
+
+def validate_raw_duration(
+    sequences: list[PulseSequence], options: ExecutionParameters
+) -> None:
+    """Require each RAW shot to span the whole scope memory.
+
+    The scope capture restarts at every shot. Samples never written by the current
+    experiment retain data from previous ones, since hardware averaging does not reset
+    them. Acquisition and relaxation are a lower bound of the time between two captures,
+    so together they must fill the trace.
+    """
+    if options.acquisition_type is not AcquisitionType.RAW:
+        return
+
+    relaxation = default(options.relaxation_time, 0)
+    for sequence in sequences:
+        for _, event in sequence:
+            acq = event.acquisition if isinstance(event, Readout) else event
+            if (
+                isinstance(acq, AcquisitionPulse)
+                and acq.duration + relaxation < SCOPE_MEMORY
+            ):
+                raise ValueError(
+                    f"RAW acquisition requires acquisition duration ({acq.duration:g} "
+                    f"ns) plus relaxation time ({relaxation:g} ns) to be at least "
+                    f"{SCOPE_MEMORY} ns, to fill the scope memory."
+                )
