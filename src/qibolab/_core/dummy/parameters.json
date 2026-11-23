@@ -46,15 +46,18 @@
     },
     "0/flux": {
       "kind": "dc",
-      "offset": -0.1
+      "offset": -0.1,
+      "inactive_point": 0.3
     },
     "1/flux": {
       "kind": "dc",
-      "offset": 0.0
+      "offset": 0.0,
+      "inactive_point": 0.35
     },
     "2/flux": {
       "kind": "dc",
-      "offset": 0.1
+      "offset": 0.1,
+      "inactive_point": -0.3
     },
     "3/flux": {
       "kind": "dc",
