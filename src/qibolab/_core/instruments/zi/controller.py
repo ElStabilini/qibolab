@@ -424,6 +424,7 @@ class ZiController(Controller):
                 stack.enter_context(
                     experiment.sweep(parameter=group, auto_chunking=i == 0)
                 )
+            pulses: pulse.Pulses = {}
             for sequence in sequences:
                 with experiment.section():
                     for id in ids:
@@ -434,6 +435,7 @@ class ZiController(Controller):
                         self.channels,
                         configs,
                         swept,
+                        pulses,
                         options.acquisition_type is AcquisitionType.DISCRIMINATION,
                     )
                 with experiment.section():

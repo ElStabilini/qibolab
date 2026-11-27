@@ -1,8 +1,7 @@
 """Conversion of qibolab sequences to LabOne Q operations."""
 
-from functools import cache
-
 import numpy as np
+from laboneq.dsl.experiment import PulseFunctional
 from laboneq.simple import Experiment, Section, pulse_library
 from pydantic import TypeAdapter
 
@@ -13,7 +12,6 @@ from qibolab._core.pulses import (
     Delay,
     Envelope,
     Pulse,
-    PulseId,
     Readout,
     Rectangular,
 )
@@ -22,6 +20,9 @@ from qibolab._core.sequence import PulseSequence
 from .sweep import NS, Swept
 
 __all__ = []
+
+Pulses = dict[tuple, PulseFunctional]
+"""LabOne Q pulses of one experiment, by the arguments that built them."""
 
 
 @pulse_library.register_pulse_functional
@@ -36,16 +37,34 @@ def qibolab_envelope(x, length, sampling_rate, envelope: dict, **_):
     return (shape.i(samples) + 1j * shape.q(samples))[index]
 
 
-@cache
-def waveform(envelope: Envelope, duration: float):
+def waveform(pulses: Pulses, envelope: Envelope, duration: float) -> PulseFunctional:
     """Unit-amplitude LabOne Q pulse with the shape of a qibolab envelope.
 
-    Equal envelopes give the same object, since an SHFQA output can only hold one
-    waveform.
+    Equal envelopes give the same object from ``pulses``, since an SHFQA output can
+    only hold one waveform.
     """
-    return qibolab_envelope(
-        length=duration * NS, envelope=envelope.model_dump(mode="json")
-    )
+    key = (envelope, duration)
+    if key not in pulses:
+        pulses[key] = qibolab_envelope(
+            length=duration * NS, envelope=envelope.model_dump(mode="json")
+        )
+    return pulses[key]
+
+
+def kernel(pulses: Pulses, duration: float, angle: float) -> PulseFunctional:
+    """Integration weights that rotate the signal by ``angle``.
+
+    The SHFQA integrates the signal times the conjugated weights, so the real part of
+    the result is the first component of the I/Q point rotated by ``angle``, the one
+    the threshold is compared to. Equal weights give the same object from ``pulses``,
+    since an acquire signal can only hold one kernel.
+    """
+    key = (duration, angle)
+    if key not in pulses:
+        pulses[key] = pulse_library.const(
+            length=duration * NS, amplitude=np.exp(-1j * angle)
+        )
+    return pulses[key]
 
 
 def play(
@@ -54,6 +73,8 @@ def play(
     channels: dict[ChannelId, Channel],
     configs: dict[str, Config],
     swept: Swept,
+    pulses: Pulses,
+    discriminate: bool = False,
 ) -> None:
     """Add the operations of ``sequence`` to the current section of ``experiment``.
 
@@ -63,13 +84,14 @@ def play(
 
     A pulse on a DC channel (flux) has no phase. A :class:`Readout` plays its probe
     pulse and acquires at the same time, integrating with unit weights (custom kernels
-    are not supported). A delay on an acquisition channel also delays its probe
+    are not supported), or rotated by the ``iq_angle`` of the channel when
+    ``discriminate`` is set. A delay on an acquisition channel also delays its probe
     channel, to keep them aligned. Swept arguments are taken from ``swept``, by the id
-    of the operation.
+    of the operation. LabOne Q pulses are taken from ``pulses``, and added to it when
+    missing, so that all the sequences of an experiment share them.
     """
     sections: dict[ChannelId, Section] = {}
     after: dict[ChannelId, list[str]] = {}
-    aligns: dict[PulseId, list[str]] = {}
 
     def section(id: ChannelId) -> Section:
         """Current section of the channel ``id``."""
@@ -80,12 +102,10 @@ def play(
 
     for id, op in sequence:
         if isinstance(op, Align):
-            if op.id not in aligns:
-                aligns[op.id] = [
-                    section(ch).uid for ch in sequence.pulse_channels(op.id)
-                ]
-            after[id] = aligns[op.id]
-            del sections[id]
+            previous = [section(ch).uid for ch in op.channels]
+            for ch in op.channels:
+                after[ch] = previous
+                del sections[ch]
             continue
         channel = channels[id]
         probe = channel.iqout(id)
@@ -99,20 +119,24 @@ def play(
             )
             section(id).play(
                 id,
-                pulse=waveform(op.envelope, op.duration),
+                pulse=waveform(pulses, op.envelope, op.duration),
                 **({"amplitude": op.amplitude} | phase | kwargs),
             )
         elif isinstance(op, Readout) and configs[id].kernel is None:
             section(id).play(
                 probe,
-                pulse=waveform(op.probe.envelope, op.probe.duration),
+                pulse=waveform(pulses, op.probe.envelope, op.probe.duration),
                 phase=op.probe.relative_phase,
                 **({"amplitude": op.probe.amplitude} | kwargs),
             )
             section(id).acquire(
                 id,
                 handle=str(op.id),
-                kernel=waveform(Rectangular(), op.acquisition.duration),
+                kernel=(
+                    kernel(pulses, op.acquisition.duration, configs[id].iq_angle or 0.0)
+                    if discriminate
+                    else waveform(pulses, Rectangular(), op.acquisition.duration)
+                ),
             )
         else:
             raise NotImplementedError(
