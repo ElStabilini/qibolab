@@ -224,7 +224,8 @@ def calibration(
 ) -> Calibration:
     """Build the LabOne Q calibration of the channels ``ids`` from their configs.
 
-    Channels with the same LO name share the LO. An acquisition channel shares the
+    Channels with the same LO name share the LO, and its ``power`` is their output
+    range. An acquisition channel shares the
     oscillator of its probe channel, which is software-modulated, and carries the
     discrimination threshold.
     """
@@ -269,7 +270,7 @@ def calibration(
             calib[id] = SignalCalibration(
                 oscillator=oscillator(id),
                 local_oscillator=lo(id),
-                range=config.power_range,
+                range=configs[channels[id].lo].power,
             )
     return calib
 

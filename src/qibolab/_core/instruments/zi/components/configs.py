@@ -2,16 +2,19 @@
 
 Register them in a platform with ``ConfigKinds.extend([ZiConfigs])``.
 
-The output and input ranges are per channel. Channels on the same physical port (e.g.
-a drive channel and its ef drive, or all the probes of one QA channel) must hold the
-same ``power_range``; LabOne Q reports a mismatch.
+The output range of a drive or probe channel is the ``power`` of its LO, in dBm: -30 to 10, in steps of
+5 dB; at 10 dBm the full scale is 1 V peak. Channels sharing an LO share the range.
+
+The input range of an acquisition channel and the output range of a DC channel
+are per channel. Channels on the same physical port must hold the same ``power_range``; LabOne Q reports a
+mismatch.
 """
 
 from typing import Literal
 
-from qibolab._core.components import AcquisitionConfig, DcConfig, IqConfig
+from qibolab._core.components import AcquisitionConfig, DcConfig
 
-__all__ = ["ZiAcquisitionConfig", "ZiConfigs", "ZiDcConfig", "ZiIqConfig"]
+__all__ = ["ZiAcquisitionConfig", "ZiConfigs", "ZiDcConfig"]
 
 
 class ZiDcConfig(DcConfig):
@@ -21,19 +24,6 @@ class ZiDcConfig(DcConfig):
 
     power_range: float
     """Output range in V."""
-
-
-class ZiIqConfig(IqConfig):
-    """IQ channel config for an SHFSG or SHFQA output."""
-
-    kind: Literal["zi-iq"] = "zi-iq"
-
-    power_range: float
-    """Output range in dBm.
-
-    Possible values are -30 to 10, in steps of 5 dB. At 10 dBm the full scale is
-    1 V peak.
-    """
 
 
 class ZiAcquisitionConfig(AcquisitionConfig):
@@ -48,4 +38,4 @@ class ZiAcquisitionConfig(AcquisitionConfig):
     """
 
 
-ZiConfigs = ZiIqConfig | ZiDcConfig | ZiAcquisitionConfig
+ZiConfigs = ZiDcConfig | ZiAcquisitionConfig

@@ -1,5 +1,7 @@
 """Tests emulated execution, replicating the calls of qibocal protocols."""
 
+from copy import deepcopy
+
 import numpy as np
 import pytest
 
@@ -13,6 +15,7 @@ from qibolab._core.execution_parameters import (
     ExecutionParameters,
 )
 from qibolab._core.instruments.zi.pulse import NS
+from qibolab._core.parameters import update_configs
 from qibolab._core.pulses import Delay, Gaussian, Pulse, Readout, Rectangular
 from qibolab._core.sequence import PulseSequence
 from qibolab._core.sweeper import Parameter, Sweeper
@@ -154,6 +157,42 @@ def test_resonator_punchout(connected, configs):  # noqa: F811
 
     for result in results.values():
         assert result.shape == opts.results_shape(sweepers)
+
+
+def test_resonator_punchout_attenuation(
+    connected,
+    channels,  # noqa: F811
+    configs,  # noqa: F811
+    monkeypatch,
+):
+    """One execute per attenuation, with the probe LO ``power`` as an update.
+
+    As ``resonator_punchout_attenuation``, which writes ``power = -attenuation`` on
+    the probe LO; it must reach the range of every probe on that LO.
+    """
+    sequence = readouts(range(NQUBITS))
+    probes = [f"q{q}/probe" for q in range(NQUBITS)]
+    los = {channels[p].lo for p in probes}
+    sweepers = [frequencies(configs, probes)]
+    opts = options(AveragingMode.CYCLIC)
+    experiments = []
+    compile = connected.session.compile
+    monkeypatch.setattr(
+        connected.session,
+        "compile",
+        lambda experiment: experiments.append(experiment) or compile(experiment),
+    )
+
+    for attenuation in range(0, 31, 5):
+        updated = deepcopy(configs)
+        update_configs(updated, [{lo: {"power": -attenuation}} for lo in los])
+        results = connected.play(updated, [sequence], opts, sweepers)
+
+        calib = experiments[-1].get_calibration()
+        assert {calib[p].range for p in probes} == {-attenuation}
+        for result in results.values():
+            assert result.shape == opts.results_shape(sweepers)
+            assert not np.isnan(result).any()
 
 
 @pytest.mark.parametrize(

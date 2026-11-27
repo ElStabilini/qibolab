@@ -6,11 +6,15 @@ pytest.importorskip("laboneq")
 
 from laboneq.simple import Experiment, ExperimentSignal, ModulationType, pulse_library
 
-from qibolab._core.components import DcChannel, ExponentialFilter, OscillatorConfig
+from qibolab._core.components import (
+    DcChannel,
+    ExponentialFilter,
+    IqConfig,
+    OscillatorConfig,
+)
 from qibolab._core.instruments.zi import (
     ZiAcquisitionConfig,
     ZiDcConfig,
-    ZiIqConfig,
     infer_los,
 )
 from qibolab._core.instruments.zi.controller import calibration, signals
@@ -38,16 +42,18 @@ def configs(channels):
     configs = {}
     for i in range(NQUBITS):
         q = f"q{i}"
-        configs[f"{q}/drive"] = ZiIqConfig(frequency=6.3e9 + i * 1e6, power_range=10)
-        configs[f"{q}/probe"] = ZiIqConfig(frequency=7.0e9 + i * 1e6, power_range=5)
+        configs[f"{q}/drive"] = IqConfig(frequency=6.3e9 + i * 1e6)
+        configs[f"{q}/probe"] = IqConfig(frequency=7.0e9 + i * 1e6)
         configs[f"{q}/acquisition"] = ZiAcquisitionConfig(
             delay=200, smearing=0, power_range=-30
         )
         configs[f"{q}/flux"] = ZiDcConfig(offset=0.1 * i, power_range=5)
     for id, ch in channels.items():
         if getattr(ch, "lo", None) is not None:
-            lo = PROBE_LO if id.endswith("probe") else DRIVE_LO
-            configs[ch.lo] = OscillatorConfig(frequency=lo, power=0)
+            probe = id.endswith("probe")
+            configs[ch.lo] = OscillatorConfig(
+                frequency=PROBE_LO if probe else DRIVE_LO, power=5 if probe else 10
+            )
     return configs
 
 
@@ -61,12 +67,13 @@ def test_drive(channels, configs):
 
 def test_drive_extra_shares_lo(channels, configs):
     channels["q0/drive12"] = channels["q0/drive"]
-    configs["q0/drive12"] = ZiIqConfig(frequency=6.1e9, power_range=10)
+    configs["q0/drive12"] = IqConfig(frequency=6.1e9)
     calib = calibration(["q0/drive", "q0/drive12"], channels, INSTRUMENTS, configs)
     drive, drive12 = calib["q0/drive"], calib["q0/drive12"]
     assert drive.local_oscillator is drive12.local_oscillator
     assert drive.oscillator is not drive12.oscillator
     assert drive12.oscillator.frequency == pytest.approx(6.1e9 - DRIVE_LO)
+    assert drive.range == drive12.range == 10
 
 
 def test_probe_and_acquisition_share_oscillator(channels, configs):
@@ -80,6 +87,21 @@ def test_probe_and_acquisition_share_oscillator(channels, configs):
     assert probe.range == 5
     assert acq.port_delay == pytest.approx(200e-9)
     assert acq.range == -30
+
+
+def test_range_from_lo(channels, configs):
+    """The output range is the LO power, shared by the channels on that LO."""
+    lo = channels["q0/probe"].lo
+    configs[lo] = configs[lo].model_copy(update={"power": -20})
+    ids = ["q0/probe", "q1/probe", "q0/drive", "q1/drive", "q2/drive"]
+    calib = calibration(ids, channels, INSTRUMENTS, configs)
+    assert calib["q0/probe"].range == calib["q1/probe"].range == -20
+    # q0 and q1 share an SHFSG8 synthesizer, q2 is on the next one
+    lo = channels["q0/drive"].lo
+    configs[lo] = configs[lo].model_copy(update={"power": 0})
+    calib = calibration(ids, channels, INSTRUMENTS, configs)
+    assert calib["q0/drive"].range == calib["q1/drive"].range == 0
+    assert calib["q2/drive"].range == 10
 
 
 def test_threshold(channels, configs):
