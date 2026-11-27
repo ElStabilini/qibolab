@@ -102,13 +102,38 @@ def frequencies(configs, channels, points: int = 5) -> list[Sweeper]:  # noqa: F
     ]
 
 
-def options(averaging_mode) -> ExecutionParameters:
+def options(
+    averaging_mode, acquisition_type=AcquisitionType.INTEGRATION
+) -> ExecutionParameters:
     return ExecutionParameters(
         nshots=NSHOTS,
         relaxation_time=1000,
-        acquisition_type=AcquisitionType.INTEGRATION,
+        acquisition_type=acquisition_type,
         averaging_mode=averaging_mode,
     )
+
+
+def classified(configs) -> dict:  # noqa: F811
+    """Configs with the ``iq_angle`` and ``threshold`` of a classification."""
+    configs = deepcopy(configs)
+    for q in range(NQUBITS):
+        id = f"q{q}/acquisition"
+        configs[id] = configs[id].model_copy(
+            update={"iq_angle": 0.3 * q, "threshold": 1e-3}
+        )
+    return configs
+
+
+def check_states(results, opts, sweepers):
+    """Discriminated results: real, with no i/q axis.
+
+    The emulator returns a constant instead of states, so whether they are 0/1
+    (probabilities when averaged) can only be checked on hardware.
+    """
+    for result in results.values():
+        assert result.shape == opts.results_shape(sweepers)
+        assert np.isrealobj(result)
+        assert not np.isnan(result).any()
 
 
 @pytest.mark.parametrize(
@@ -375,19 +400,24 @@ def test_rabi_length_chunked(connected, configs, averaging_mode):  # noqa: F811
         assert not np.isnan(result).any()
 
 
-@pytest.mark.parametrize(
-    "averaging_mode", [AveragingMode.CYCLIC, AveragingMode.SINGLESHOT]
-)
-def test_t1_signal(connected, configs, averaging_mode):  # noqa: F811
-    """One ``Delay`` object before the readout of every qubit, as ``t1_signal``."""
+def t1(qubits) -> tuple[PulseSequence, list[Delay]]:
+    """One ``Delay`` object before the readout of every qubit, as ``t1_sequence``."""
     delay = Delay(duration=0)
     sequence = PulseSequence()
-    for q in range(NQUBITS):
+    for q in qubits:
         sequence.append((f"q{q}/drive", rx()))
         sequence.append((f"q{q}/acquisition", Delay(duration=RX)))
         sequence.append((f"q{q}/acquisition", delay))
         sequence.append((f"q{q}/acquisition", readout()))
-    sweepers = [[duration(NQUBITS * [delay], np.arange(0, 2000, 400))]]
+    return sequence, len(qubits) * [delay]
+
+
+@pytest.mark.parametrize(
+    "averaging_mode", [AveragingMode.CYCLIC, AveragingMode.SINGLESHOT]
+)
+def test_t1_signal(connected, configs, averaging_mode):  # noqa: F811
+    sequence, delays = t1(range(NQUBITS))
+    sweepers = [[duration(delays, np.arange(0, 2000, 400))]]
     opts = options(averaging_mode)
 
     results = connected.play(configs, [sequence], opts, sweepers)
@@ -417,6 +447,70 @@ def test_ramsey_signal(connected, configs):  # noqa: F811
     for result in results.values():
         assert result.shape == opts.results_shape(sweepers)
         assert not np.isnan(result).any()
+
+
+def swept_amplitude() -> tuple[PulseSequence, Sweeper]:
+    sequence = rabi(range(NQUBITS))
+    values = np.linspace(0, 1, 4)
+    return sequence, Sweeper(
+        parameter=Parameter.amplitude, values=values, pulses=drive_pulses(sequence)
+    )
+
+
+def swept_delay() -> tuple[PulseSequence, Sweeper]:
+    sequence, delays = t1(range(NQUBITS))
+    return sequence, duration(delays, np.arange(0, 2000, 400))
+
+
+@pytest.mark.parametrize("sweep", [swept_amplitude, swept_delay])
+@pytest.mark.parametrize(
+    "averaging_mode", [AveragingMode.CYCLIC, AveragingMode.SINGLESHOT]
+)
+def test_discrimination(connected, configs, averaging_mode, sweep):  # noqa: F811
+    """States per shot, or probabilities of state 1, along a real-time sweep.
+
+    A drive amplitude stands for ``rabi_amplitude``, a ``Delay`` shared by all the
+    readouts for ``t1`` and ``ramsey`` (single shot and averaged).
+    """
+    sequence, sweeper = sweep()
+    sweepers = [[sweeper]]
+    opts = options(averaging_mode, AcquisitionType.DISCRIMINATION)
+
+    results = connected.play(classified(configs), [sequence], opts, sweepers)
+
+    assert set(results) == {ro.id for _, ro in sequence.acquisitions}
+    check_states(results, opts, sweepers)
+
+
+@pytest.mark.parametrize(
+    "acquisition_type", [AcquisitionType.INTEGRATION, AcquisitionType.DISCRIMINATION]
+)
+def test_two_acquires_per_channel(connected, configs, acquisition_type):  # noqa: F811
+    """Two readouts of each qubit in one shot give one result each.
+
+    As ``readout_characterization`` (integration) and ``zeno``: both acquires of a
+    channel share one kernel object, rotated when discriminating.
+    """
+    sequence = PulseSequence()
+    for q in range(NQUBITS):
+        acquisition = f"q{q}/acquisition"
+        sequence.append((f"q{q}/drive", rx()))
+        sequence.append((acquisition, Delay(duration=RX)))
+        sequence.append((acquisition, readout()))
+        sequence.append((acquisition, Delay(duration=200)))
+        sequence.append((acquisition, readout()))
+    opts = options(AveragingMode.SINGLESHOT, acquisition_type)
+
+    results = connected.play(classified(configs), [sequence], opts, [])
+
+    assert set(results) == {ro.id for _, ro in sequence.acquisitions}
+    assert len(results) == 2 * NQUBITS
+    if acquisition_type is AcquisitionType.DISCRIMINATION:
+        check_states(results, opts, [])
+    else:
+        for result in results.values():
+            assert result.shape == (NSHOTS, 2)
+            assert not np.isnan(result).any()
 
 
 def test_spin_echo_signal(connected, configs):  # noqa: F811

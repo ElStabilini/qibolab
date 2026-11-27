@@ -80,7 +80,8 @@ def play(
 
     The operations of each channel go into a section of their own, and an
     :class:`Align` starts new sections on its channels, played after the previous
-    ones of the same channels.
+    ones of the same channels. A :class:`Readout` ends the section of its channel, so
+    that further operations go into the next one.
 
     A pulse on a DC channel (flux) has no phase. A :class:`Readout` plays its probe
     pulse and acquires at the same time, integrating with unit weights (custom kernels
@@ -138,6 +139,8 @@ def play(
                     else waveform(pulses, Rectangular(), op.acquisition.duration)
                 ),
             )
+            # a section that acquires may play only once per signal
+            after[id] = [sections.pop(id).uid]
         else:
             raise NotImplementedError(
                 f"{type(op).__name__} on channel '{id}' is not supported."
