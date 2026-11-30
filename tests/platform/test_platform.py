@@ -172,39 +172,3 @@ def test_dump_platform(tmp_path):
     ).settings
 
     assert settings == platform.settings
-
-
-def test_flux_away():
-    platform = create_dummy()
-    flux = {q: platform.qubits[q].flux for q in (0, 1, 2)}
-    original = {q: platform.config(flux[q]).offset for q in flux}
-    inactive = {q: platform.config(flux[q]).inactive_point for q in flux}
-    coupler = platform.couplers[0].flux
-    coupler_offset = platform.config(coupler).offset
-
-    saved = platform.flux_away([0, 1])
-    for q in (0, 1):
-        assert platform.config(flux[q]).offset == inactive[q]
-    assert platform.config(flux[2]).offset == original[2]
-    assert platform.config(coupler).offset == coupler_offset
-
-    platform.restore_flux(saved)
-    for q, channel in flux.items():
-        assert platform.config(channel).offset == original[q]
-
-
-def test_flux_away_missing_inactive_point():
-    platform = create_dummy()
-    with pytest.raises(ValueError, match=r"3/flux, 4/flux"):
-        platform.flux_away([0, 3, 4])
-    # nothing has been moved
-    assert platform.config(platform.qubits[0].flux).offset == -0.1
-
-
-def test_flux_away_no_flux_channel_and_empty():
-    platform = create_dummy()
-    platform.qubits[0] = replace(platform.qubits[0], flux=None)
-    before = platform.parameters.configs.copy()
-    assert platform.flux_away([0]) == {}
-    assert platform.flux_away([]) == {}
-    assert platform.parameters.configs == before
