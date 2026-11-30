@@ -6,7 +6,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Literal
 
-from ..components import Config, DcConfig
+from ..components import Config
 from ..components.channels import Channel
 from ..execution_parameters import ExecutionParameters
 from ..identifier import ChannelId, QubitId, QubitPairId, Result
@@ -21,7 +21,6 @@ from ..parameters import (
 from ..pulses import PulseId
 from ..qubits import Qubit, QubitMap
 from ..sequence import PulseSequence
-from ..serialize import replace
 from ..sweeper import ParallelSweepers
 
 __all__ = ["Platform"]
@@ -147,37 +146,6 @@ class Platform:
     def update(self, update: Update):
         """Update platform's parameters."""
         self.parameters = self.parameters.replace(update)
-
-    def flux_away(self, qubits: list[QubitId]) -> dict[ChannelId, Config]:
-        """Move the given qubits to their inactive point."""
-        channels = [
-            flux
-            for q in qubits
-            if (flux := self.qubits[q].flux) is not None
-            and isinstance(self.config(flux), DcConfig)
-        ]
-        missing = [ch for ch in channels if self.config(ch).inactive_point is None]
-        if missing:
-            raise ValueError(
-                "flux_away requested but no inactive point for: "
-                f"{', '.join(missing)}. Set `configs.<channel>.inactive_point` in "
-                "parameters.json the first time you enable it for this platform."
-            )
-
-        configs = self.parameters.configs
-        original = {ch: configs[ch] for ch in channels}
-        for ch, cfg in original.items():
-            configs[ch] = replace(cfg, offset=cfg.inactive_point)
-
-        # Returns the original configs of the moved channels, to be passed to
-        # :meth:`restore_flux` once done. Use ``try``/``finally`` to make sure
-        # they are restored even if the experiment fails.
-
-        return original
-
-    def restore_flux(self, original: dict[ChannelId, Config]):
-        """Restore the configs returned by :meth:`flux_away`."""
-        self.parameters.configs.update(original)
 
     def connect(self):
         """Connect to all instruments."""

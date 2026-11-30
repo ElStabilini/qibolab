@@ -46,9 +46,6 @@ class DcConfig(Config):
 
     offset: float
     """DC offset/bias of the channel."""
-    inactive_point: float | None = None
-    """Offset moving the qubit to an inactive region."""
-
     filters: list[Filter] = Field(default_factory=list)
     """List of filters."""
 
