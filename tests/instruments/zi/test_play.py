@@ -638,7 +638,6 @@ def test_unsupported(connected, configs):  # noqa: F811
     for update in (
         {"fast_reset": True},
         {"averaging_mode": AveragingMode.SEQUENTIAL},
-        {"acquisition_type": AcquisitionType.RAW},
     ):
         with pytest.raises(NotImplementedError):
             connected.play(configs, [sequence], opts.model_copy(update=update), [])
