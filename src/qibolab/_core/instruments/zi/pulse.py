@@ -14,6 +14,7 @@ from qibolab._core.pulses import (
     Pulse,
     Readout,
     Rectangular,
+    VirtualZ,
 )
 from qibolab._core.sequence import PulseSequence
 
@@ -83,10 +84,13 @@ def play(
     ones of the same channels. A :class:`Readout` ends the section of its channel, so
     that further operations go into the next one.
 
-    A pulse on a DC channel (flux) has no phase. A :class:`Readout` plays its probe
-    pulse and acquires at the same time, integrating with unit weights (custom kernels
-    are not supported), or rotated by the ``iq_angle`` of the channel when
-    ``discriminate`` is set. A delay on an acquisition channel also delays its probe
+    LabOne Q rotates a pulse by ``phase``, and the oscillator by
+    ``increment_oscillator_phase``, opposite to the qibolab phases and to the Q
+    component of the envelopes, so both are passed with their sign flipped. A
+    :class:`VirtualZ` increments the phase of the oscillator of its channel, so it
+    applies to all the later pulses of the sequence on it.
+    A :class:`Readout` plays its probe
+    pulse and acquires at the same time. A delay on an acquisition channel also delays its probe
     channel, to keep them aligned. Swept arguments are taken from ``swept``, by the id
     of the operation. LabOne Q pulses are taken from ``pulses``, and added to it when
     missing, so that all the sequences of an experiment share them.
@@ -116,18 +120,24 @@ def play(
                 section(id).delay(signal, **({"time": op.duration * NS} | kwargs))
         elif isinstance(op, Pulse) and isinstance(channel, (IqChannel, DcChannel)):
             phase = (
-                {} if isinstance(channel, DcChannel) else {"phase": op.relative_phase}
+                {} if isinstance(channel, DcChannel) else {"phase": -op.relative_phase}
             )
             section(id).play(
                 id,
                 pulse=waveform(pulses, op.envelope, op.duration),
                 **({"amplitude": op.amplitude} | phase | kwargs),
             )
+        elif isinstance(op, VirtualZ) and isinstance(channel, IqChannel):
+            section(id).play(
+                id,
+                pulse=None,
+                **({"increment_oscillator_phase": -op.phase} | kwargs),
+            )
         elif isinstance(op, Readout) and configs[id].kernel is None:
             section(id).play(
                 probe,
                 pulse=waveform(pulses, op.probe.envelope, op.probe.duration),
-                phase=op.probe.relative_phase,
+                phase=-op.probe.relative_phase,
                 **({"amplitude": op.probe.amplitude} | kwargs),
             )
             section(id).acquire(
