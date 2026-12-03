@@ -6,6 +6,7 @@ from dataclasses import asdict, dataclass
 from os import PathLike
 from pathlib import Path
 
+import numpy as np
 import scipy.constants
 from pydantic import Field
 from qm import QmPendingJob, QuantumMachine, QuantumMachinesManager, generate_qua_script
@@ -497,9 +498,14 @@ class QmController(Controller):
             ids = args.sequence.pulse_channels(pulse.id)
             sampling_rate = channel_sampling_rate(configs[ids[0]])
 
-            if not abs(sweeper.values[1] - sweeper.values[0]).is_integer():
-                assert sweeper.parameter is Parameter.duration
-                assert sampling_rate > 1
+            # sub-ns durations are only reachable with upsampling
+            if not np.all(np.mod(sweeper.values, 1) == 0) and (
+                sweeper.parameter is not Parameter.duration or sampling_rate == 1
+            ):
+                raise ValueError(
+                    f"Swept durations must be integer ns at {sampling_rate} GSa/s, "
+                    f"got {sweeper.values}."
+                )
             for _id in ids:
                 assert channel_sampling_rate(configs[_id]) == sampling_rate
 
@@ -601,6 +607,12 @@ class QmController(Controller):
         Amplitude and duration sweeps require registering additional pulses in the QM
         ``config``.
         """
+        for sweeper in (s for ps in sweepers for s in ps):
+            if len(sweeper.values) == 0:
+                raise ValueError(
+                    f"The {sweeper.parameter.name} sweeper has no values, "
+                    "check that the sweep range is not empty."
+                )
         for sweeper in find_sweepers(sweepers, Parameter.frequency):
             channels = [(id, self.channels[id]) for id in sweeper.channels]
             find_lo_frequencies(args, channels, configs, sweeper.values)
