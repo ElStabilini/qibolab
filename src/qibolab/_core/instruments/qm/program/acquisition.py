@@ -118,8 +118,14 @@ class RawAcquisition(Acquisition):
     """Frequency used to demodulate the raw trace to baseband, in Hz."""
     sampling_rate: float = 1e9
     """Sampling rate of the raw trace, in Hz."""
-    adc_stream: _ResultSource | None = None
-    """Stream to collect raw ADC data."""
+    adc_streams: list[_ResultSource] = field(default_factory=list)
+    """Streams to collect raw ADC data, one for each readout pulse.
+
+    ADC trace streams cannot be buffered by pulse, so measurements of
+    different pulses on the same element need separate streams.
+    """
+    _count: int = 0
+    """Number of measurements issued, to select the stream of the next one."""
 
     def declare(self):
         self.adc_streams = [declare_stream(adc_trace=True) for _ in self.keys]
@@ -139,16 +145,18 @@ class RawAcquisition(Acquisition):
             qstream.save(f"{self.name}_{k}_Q")
 
     def fetch(self, handles):
-        ires = handles.get(f"{self.name}_I").fetch_all()
-        qres = handles.get(f"{self.name}_Q").fetch_all()
-        # convert raw ADC signal to volts, and demodulate to baseband
-        i, q = demodulate(
-            raw_to_volts(np.stack([ires, qres])),
-            self.intermediate_frequency,
-            self.sampling_rate,
-        )
-        signal = _collect(i, q, self.npulses)
-        return _split(signal, self.npulses)
+        out = []
+        for k in range(self.npulses):
+            ires = handles.get(f"{self.name}_{k}_I").fetch_all()
+            qres = handles.get(f"{self.name}_{k}_Q").fetch_all()
+            # convert raw ADC signal to volts, and demodulate to baseband
+            i, q = demodulate(
+                raw_to_volts(np.stack([ires, qres])),
+                self.intermediate_frequency,
+                self.sampling_rate,
+            )
+            out.append(_collect(i, q, 1))
+        return out
 
 
 @dataclass
