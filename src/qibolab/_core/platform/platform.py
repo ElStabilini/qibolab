@@ -76,8 +76,6 @@ class Platform:
         log.info("Loading platform %s", self.name)
         signal.signal(signal.SIGTERM, self.termination_handler)
         signal.signal(signal.SIGINT, self.termination_handler)
-        if self.resonator_type is None:
-            self.resonator_type = "3D" if self.nqubits == 1 else "2D"
 
     def __str__(self):
         return self.name
@@ -308,13 +306,15 @@ class Platform:
         """Dump platform."""
         (path / PARAMETERS).write_text(self.parameters.model_dump_json(indent=4))
 
-    def _element(self, qubit: QubitId, coupler: bool = False) -> tuple[QubitId, Qubit]:
+    def _element(
+        self, element: QubitId, coupler: bool = False
+    ) -> tuple[QubitId, Qubit]:
         elements = self.qubits if not coupler else self.couplers
         try:
-            return qubit, elements[qubit]
+            return element, elements[element]
         except KeyError:
-            assert isinstance(qubit, int)
-            return list(self.qubits.items())[qubit]
+            assert isinstance(element, int)
+            return list(elements.items())[element]
 
     def qubit(self, qubit: QubitId) -> tuple[QubitId, Qubit]:
         """Retrieve physical qubit name and object.

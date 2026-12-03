@@ -12,6 +12,7 @@ from qibolab._core.execution_parameters import (
     ExecutionParameters,
 )
 from qibolab._core.identifier import ChannelId
+from qibolab._core.pulses.modulation import demodulate
 
 
 def _collect(i, q, npulses):
@@ -111,8 +112,14 @@ def assign_variables_to_element(element, *variables):
 
 @dataclass
 class RawAcquisition(Acquisition):
-    adc_streams: list = field(default_factory=list)
-    _count: int = 0
+    """QUA variables used for raw waveform acquisition."""
+
+    intermediate_frequency: float = 0.0
+    """Frequency used to demodulate the raw trace to baseband, in Hz."""
+    sampling_rate: float = 1e9
+    """Sampling rate of the raw trace, in Hz."""
+    adc_stream: _ResultSource | None = None
+    """Stream to collect raw ADC data."""
 
     def declare(self):
         self.adc_streams = [declare_stream(adc_trace=True) for _ in self.keys]
@@ -132,12 +139,16 @@ class RawAcquisition(Acquisition):
             qstream.save(f"{self.name}_{k}_Q")
 
     def fetch(self, handles):
-        out = []
-        for k in range(self.npulses):
-            i = handles.get(f"{self.name}_{k}_I").fetch_all()
-            q = handles.get(f"{self.name}_{k}_Q").fetch_all()
-            out.append(np.stack([raw_to_volts(i), raw_to_volts(q)], axis=-1))
-        return out
+        ires = handles.get(f"{self.name}_I").fetch_all()
+        qres = handles.get(f"{self.name}_Q").fetch_all()
+        # convert raw ADC signal to volts, and demodulate to baseband
+        i, q = demodulate(
+            raw_to_volts(np.stack([ires, qres])),
+            self.intermediate_frequency,
+            self.sampling_rate,
+        )
+        signal = _collect(i, q, self.npulses)
+        return _split(signal, self.npulses)
 
 
 @dataclass
@@ -264,6 +275,8 @@ def create_acquisition(
     options: ExecutionParameters,
     threshold: float,
     angle: float,
+    intermediate_frequency: float = 0.0,
+    sampling_rate: float = 1e9,
 ) -> Acquisition:
     """Create container for the variables used for saving acquisition in the
     QUA program.
@@ -275,6 +288,11 @@ def create_acquisition(
     kwargs = {}
     if options.acquisition_type is AcquisitionType.DISCRIMINATION:
         kwargs = {"threshold": threshold, "angle": angle}
+    elif options.acquisition_type is AcquisitionType.RAW:
+        kwargs = {
+            "intermediate_frequency": intermediate_frequency,
+            "sampling_rate": sampling_rate,
+        }
     acquisition = ACQUISITION_TYPES[options.acquisition_type](
         operation, element, average, **kwargs
     )

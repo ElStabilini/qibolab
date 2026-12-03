@@ -1,6 +1,6 @@
 from enum import Enum, auto
 from math import prod
-from typing import Any, TypeVar
+from typing import Any
 
 from pydantic import Field
 from scipy.constants import nano
@@ -50,12 +50,9 @@ Maps component name to corresponding update, which in turn is a map from
 config property name that needs an update to its new value.
 """
 
-# TODO: replace with https://docs.python.org/3/reference/compound_stmts.html#type-params
-T = TypeVar("T")
-
 
 # TODO: lift for general usage in Qibolab
-def default(value: T | None, default: T) -> T:
+def default[T](value: T | None, default: T) -> T:
     """None replacement shortcut."""
     return value if value is not None else default
 
@@ -111,14 +108,18 @@ class ExecutionParameters(Model):
         self,
         sequences: list[PulseSequence],
         sweepers: list[ParallelSweepers],
-        time_of_flight: float = 0.0,
+        overhead: float = 0.0,
     ) -> float:
-        """Estimate experiment duration."""
+        """Estimate experiment duration.
+
+        ``overhead`` is an additional fixed time per shot, in ns, not represented in the
+        sequences.
+        """
         duration = sum(seq.duration for seq in sequences)
         relaxation = default(self.relaxation_time, 0)
         nshots = default(self.nshots, 0)
         return (
-            (duration + len(sequences) * relaxation + time_of_flight)
+            (duration + len(sequences) * relaxation + overhead)
             * nshots
             * nano
             * prod(iteration_length(s) for s in sweepers)
