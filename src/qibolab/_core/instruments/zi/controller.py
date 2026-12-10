@@ -244,9 +244,9 @@ def calibration(
             id,
             Oscillator(
                 frequency=configs[id].frequency - lo(id).frequency,
-                modulation_type=ModulationType.SOFTWARE
-                if software
-                else ModulationType.HARDWARE,
+                modulation_type=(
+                    ModulationType.SOFTWARE if software else ModulationType.HARDWARE
+                ),
             ),
         )
 
@@ -387,15 +387,14 @@ class ZiController(Controller):
     ) -> dict[PulseId, Result]:
         """Execute the sequences in a single LabOne Q experiment.
 
-        Each sequence is followed by the relaxation time. Sweeps on a
-        hardware-modulated channel (drive) and of delays run in real time, inside the
-        acquisition loop, the outermost one split in chunks when it does not fit in
+        Each sequence starts with the phase reset of the hardware oscillators, and is followed by the relaxation time.
+        Sweeps on a
+        hardware-modulated channel and of delays run in real time, the outermost one split in chunks when it does not fit in
         the instruments' memory; the ones on a software-modulated channel (probe) and
-        on a DC channel (flux offset) run in near time, around it. After an offset
+        on a DC channel run in near time, around it. After an offset
         sweep, the swept DC channels are set back to their configured offsets.
-        :attr:`AcquisitionType.INTEGRATION` and :attr:`AcquisitionType.DISCRIMINATION`
-        are supported, with cyclic or single-shot averaging.
         """
+
         if options.acquisition_type not in _ACQUISITION:
             raise NotImplementedError(f"{options.acquisition_type} is not supported.")
         if options.averaging_mode not in _AVERAGING:
@@ -430,6 +429,12 @@ class ZiController(Controller):
                 with experiment.section():
                     for id in ids:
                         experiment.reserve(id)
+                    # virtual Z phases apply within one sequence only
+                    with experiment.section():
+                        for id in ids:
+                            experiment.reserve(id)
+                            if sweep._channel_target(id, calib) is sweep.Target.DRIVE:
+                                experiment.reset_oscillator_phase(id)
                     pulse.play(
                         experiment,
                         sequence,

@@ -14,9 +14,18 @@ from qibolab._core.execution_parameters import (
     AveragingMode,
     ExecutionParameters,
 )
+from qibolab._core.instruments.zi import results as results_module
 from qibolab._core.instruments.zi.pulse import NS
 from qibolab._core.parameters import update_configs
-from qibolab._core.pulses import Delay, Gaussian, Pulse, Readout, Rectangular
+from qibolab._core.pulses import (
+    Custom,
+    Delay,
+    Gaussian,
+    Pulse,
+    Readout,
+    Rectangular,
+    VirtualZ,
+)
 from qibolab._core.sequence import PulseSequence
 from qibolab._core.sweeper import Parameter, Sweeper
 
@@ -302,6 +311,92 @@ def test_near_and_real_time_axes(connected, configs, averaging_mode):  # noqa: F
     for result in results.values():
         assert result.shape == opts.results_shape(sweepers)
         assert not np.isnan(result).any()
+
+
+@pytest.mark.parametrize(
+    "averaging_mode", [AveragingMode.CYCLIC, AveragingMode.SINGLESHOT]
+)
+def test_parallel_near_and_real_time(connected, configs, averaging_mode):  # noqa: F811
+    """A group mixing a real-time and a near-time sweep runs in near time.
+
+    The drive frequency can be swept in real time, the probe one cannot, so the
+    two are swept together in near time, nested in a real-time drive amplitude.
+    """
+    sequence = rabi([0])
+    amplitude = Sweeper(
+        parameter=Parameter.amplitude,
+        range=(0.0, 1.0, 0.25),
+        pulses=drive_pulses(sequence),
+    )
+    sweepers = [[amplitude], frequencies(configs, ["q0/drive", "q0/probe"], 3)]
+    opts = options(averaging_mode)
+
+    results = connected.play(configs, [sequence], opts, sweepers)
+
+    for result in results.values():
+        assert result.shape == opts.results_shape(sweepers)
+        assert not np.isnan(result).any()
+
+
+@pytest.mark.parametrize(
+    "averaging_mode", [AveragingMode.CYCLIC, AveragingMode.SINGLESHOT]
+)
+def test_result_axes(connected, channels, configs, monkeypatch, averaging_mode):  # noqa: F811
+    """The axes map handed to the parser is the layout LabOne Q really returns.
+
+    Real-time and near-time sweeps alternate, so LabOne Q reorders them: each axis
+    of its raw result must carry the values of the qibolab sweeper that the map
+    assigns to it (the shots for ``None``).
+    """
+    sequence = rabi([0])
+    readout = [ro for _, ro in sequence.acquisitions]
+    sweepers = [
+        [
+            Sweeper(
+                parameter=Parameter.amplitude,
+                values=np.linspace(0, 1, 2),
+                pulses=drive_pulses(sequence),
+            )
+        ],
+        frequencies(configs, ["q0/probe"], 3),
+        frequencies(configs, ["q0/drive"], 4),
+        [
+            Sweeper(
+                parameter=Parameter.amplitude,
+                values=np.linspace(0.1, 0.5, 5),
+                pulses=readout,
+            )
+        ],
+    ]
+    raw, maps = [], []
+    run, parse = connected.session.run, results_module.parse
+    monkeypatch.setattr(
+        connected.session, "run", lambda c: raw.append(run(c)) or raw[-1]
+    )
+    monkeypatch.setattr(
+        results_module,
+        "parse",
+        lambda d, o, axes: maps.append(axes) or parse(d, o, axes),
+    )
+    opts = options(averaging_mode)
+
+    result = connected.play(configs, [sequence], opts, sweepers)[readout[0].id]
+
+    assert result.shape == opts.results_shape(sweepers)
+    grids = raw[0].get_axis(str(readout[0].id))
+    # without single shots, the results have no shots axis
+    shots = averaging_mode is AveragingMode.SINGLESHOT
+    axes = [index for index in maps[0] if shots or index is not None]
+    assert len(grids) == len(axes)
+    for grid, index in zip(grids, axes):
+        if index is None:
+            assert len(grid) == NSHOTS
+            continue
+        (sweeper,) = sweepers[index]
+        values = sweeper.values
+        if sweeper.parameter is Parameter.frequency:
+            values = values - configs[channels[sweeper.channels[0]].lo].frequency
+        assert np.ravel(grid) == pytest.approx(values)
 
 
 def test_single_shot_classification(connected, configs):  # noqa: F811
@@ -628,13 +723,20 @@ def test_unsupported(connected, configs):  # noqa: F811
         (Parameter.duration_interpolated, drive),
         (Parameter.duration, sequence.acquisitions[0][1]),
     ]:
-        duration = Sweeper(parameter=parameter, values=np.array([40]), pulses=[pulse])
-        with pytest.raises(NotImplementedError, match="duration"):
-            connected.play(configs, [sequence], opts, [[duration]])
-    # the drive frequency is swept in real time, the probe one in near time
-    parallel = frequencies(configs, ["q0/drive", "q0/probe"])
-    with pytest.raises(NotImplementedError, match="real time"):
-        connected.play(configs, [sequence], opts, [parallel])
+        sweeper = Sweeper(parameter=parameter, values=np.array([40]), pulses=[pulse])
+        with pytest.raises(NotImplementedError, match=parameter.name):
+            connected.play(configs, [sequence], opts, [[sweeper]])
+    # a flux line has no oscillator
+    flux = Sweeper(
+        parameter=Parameter.frequency, values=np.array([1e6]), channels=["q0/flux"]
+    )
+    with pytest.raises(NotImplementedError, match="frequency of a flux"):
+        connected.play(configs, [sequence], opts, [[flux]])
+    # nor a phase to increment
+    with pytest.raises(NotImplementedError, match="VirtualZ on channel 'q0/flux'"):
+        connected.play(
+            configs, [PulseSequence([("q0/flux", VirtualZ(phase=0.1))])], opts, []
+        )
     for update in (
         {"fast_reset": True},
         {"averaging_mode": AveragingMode.SEQUENTIAL},
@@ -642,3 +744,226 @@ def test_unsupported(connected, configs):  # noqa: F811
     ):
         with pytest.raises(NotImplementedError):
             connected.play(configs, [sequence], opts.model_copy(update=update), [])
+
+
+PHASES = np.linspace(0, 2 * np.pi, 5, endpoint=False)
+"""Swept phases, in rad."""
+
+
+def check(results, opts, sweepers):
+    """Results of either acquisition type: shape, and no NaN."""
+    if opts.acquisition_type is AcquisitionType.DISCRIMINATION:
+        check_states(results, opts, sweepers)
+        return
+    for result in results.values():
+        assert result.shape == opts.results_shape(sweepers)
+        assert not np.isnan(result).any()
+
+
+def drive_output(connected, configs, monkeypatch, sequences) -> list[np.ndarray]:  # noqa: F811
+    """Baseband samples of each pulse played on ``q0/drive`` in the first shot.
+
+    Each sequence must hold a single pulse on ``q0/drive``.
+    """
+    compiled = []
+    compile = connected.session.compile
+    monkeypatch.setattr(
+        connected.session,
+        "compile",
+        lambda experiment: compiled.append(compile(experiment)) or compiled[-1],
+    )
+    connected.play(configs, sequences, options(AveragingMode.CYCLIC), [])
+    channel = connected.session.device_setup.logical_signal_by_uid("q0/drive")
+    wave = (
+        OutputSimulator(compiled[0])
+        .get_snippet(channel.physical_channel, start=0, output_length=10e-6)
+        .wave
+    )
+    edges = np.flatnonzero(np.diff((np.abs(wave) > 1e-6).astype(int)))
+    starts, ends = edges[::2] + 1, edges[1::2] + 1
+    return [wave[s:e] for s, e in zip(starts, ends)][: len(sequences)]
+
+
+def test_phase_direction(connected, configs, monkeypatch):  # noqa: F811
+    """A relative phase rotates as the Q component of the envelope, as in qibolab.
+
+    A phase of pi/2 on a pure I envelope gives the pulse whose Q is that envelope.
+    """
+    gaussian = Gaussian(rel_sigma=1 / 6)
+    samples = int(RX * connected.sampling_rate)
+    phased = Pulse(
+        duration=RX, amplitude=0.5, envelope=gaussian, relative_phase=np.pi / 2
+    )
+    quadrature = Pulse(
+        duration=RX,
+        amplitude=0.5,
+        envelope=Custom(i_=np.zeros(samples), q_=gaussian.i(samples)),
+    )
+
+    phased, quadrature = drive_output(
+        connected,
+        configs,
+        monkeypatch,
+        [PulseSequence([("q0/drive", p)]) for p in (phased, quadrature)],
+    )
+
+    np.testing.assert_allclose(phased, quadrature, atol=1e-6)
+    assert np.angle(phased[np.argmax(np.abs(phased))]) == pytest.approx(np.pi / 2)
+
+
+def test_virtual_z(connected, configs, monkeypatch):  # noqa: F811
+    """A virtual Z adds its phase to the later pulses of its channel.
+
+    It gives the same pulse as a relative phase, and it does not carry over to the
+    next sequence.
+    """
+    theta = 0.7
+    virtual = PulseSequence([("q0/drive", VirtualZ(phase=theta)), ("q0/drive", rx())])
+    plain = PulseSequence([("q0/drive", rx())])
+    phased = PulseSequence(
+        [("q0/drive", rx().model_copy(update={"relative_phase": theta}))]
+    )
+
+    virtual, plain, phased = drive_output(
+        connected, configs, monkeypatch, [virtual, plain, phased]
+    )
+
+    np.testing.assert_allclose(virtual, phased, atol=1e-6)
+    assert np.angle(virtual[np.argmax(np.abs(virtual))]) == pytest.approx(theta)
+    np.testing.assert_allclose(plain.imag, 0, atol=1e-6)
+
+
+def second_rotation(qubits) -> tuple[PulseSequence, list[Pulse]]:
+    """Two pi/2 pulses per qubit, the second to be swept in phase, as ``qubit_vz``."""
+    sequence = PulseSequence()
+    second = []
+    for q in qubits:
+        first, last = rx(), rx()
+        second.append(last)
+        sequence.append((f"q{q}/drive", first))
+        sequence.append((f"q{q}/drive", last))
+        sequence.append((f"q{q}/acquisition", Delay(duration=2 * RX)))
+        sequence.append((f"q{q}/acquisition", readout()))
+    return sequence, second
+
+
+ACQUISITIONS = [AcquisitionType.INTEGRATION, AcquisitionType.DISCRIMINATION]
+
+
+@pytest.mark.parametrize("acquisition_type", ACQUISITIONS)
+@pytest.mark.parametrize(
+    "averaging_mode", [AveragingMode.CYCLIC, AveragingMode.SINGLESHOT]
+)
+def test_relative_phase_sweep(
+    connected,
+    configs,  # noqa: F811
+    averaging_mode,
+    acquisition_type,
+):
+    """Real-time phase of one pulse per qubit, as ``qubit_vz``."""
+    sequence, pulses = second_rotation(range(NQUBITS))
+    sweepers = [
+        [Sweeper(parameter=Parameter.relative_phase, values=PHASES, pulses=pulses)]
+    ]
+    opts = options(averaging_mode, acquisition_type)
+
+    results = connected.play(classified(configs), [sequence], opts, sweepers)
+
+    check(results, opts, sweepers)
+
+
+@pytest.mark.parametrize("acquisition_type", ACQUISITIONS)
+@pytest.mark.parametrize(
+    "averaging_mode", [AveragingMode.CYCLIC, AveragingMode.SINGLESHOT]
+)
+def test_virtual_z_sweep(connected, configs, averaging_mode, acquisition_type):  # noqa: F811
+    """Many virtual Z's in one group of sweepers, as ``standard_rb_sweeper``.
+
+    Each virtual Z object is shared by the drives of all the qubits, and the same
+    pi/2 pulse is repeated on each drive.
+    """
+    qubits = range(3)
+    vzs = [VirtualZ(phase=0.0) for _ in range(9)]
+    pulses = {q: rx() for q in qubits}
+    sequence = PulseSequence()
+    for vz in vzs:
+        for q in qubits:
+            sequence.append((f"q{q}/drive", vz))
+            sequence.append((f"q{q}/drive", pulses[q]))
+    sequence = sequence | readouts(qubits)
+    sweepers = [
+        [
+            Sweeper(parameter=Parameter.phase, values=-PHASES * k, pulses=[vz])
+            for k, vz in enumerate(vzs)
+        ]
+    ]
+    opts = options(averaging_mode, acquisition_type)
+
+    results = connected.play(classified(configs), [sequence], opts, sweepers)
+
+    check(results, opts, sweepers)
+
+
+@pytest.mark.parametrize("acquisition_type", ACQUISITIONS)
+def test_virtual_z_sweep_across_sequences(
+    connected,
+    configs,  # noqa: F811
+    acquisition_type,
+):
+    """One sweeper of virtual Z's in several sequences, as ``correct_virtual_z_phases``."""
+    vzs = [VirtualZ(phase=0.0) for _ in range(2)]
+    sequences = [
+        PulseSequence([("q0/drive", rx()), ("q0/drive", vz), ("q0/drive", rx())])
+        | readouts([0])
+        for vz in vzs
+    ]
+    sweepers = [[Sweeper(parameter=Parameter.phase, values=-PHASES, pulses=vzs)]]
+    opts = options(AveragingMode.CYCLIC, acquisition_type)
+
+    results = connected.play(classified(configs), sequences, opts, sweepers)
+
+    assert len(results) == 2
+    check(results, opts, sweepers)
+
+
+@pytest.mark.parametrize("acquisition_type", ACQUISITIONS)
+def test_fixed_phases(connected, configs, acquisition_type):  # noqa: F811
+    """Fixed virtual Z's and phases in many sequences, as ``allxy`` and ``standard_rb``.
+
+    The same pulse is also played with phases 0 and pi, with the same id, as
+    ``drag_tuning`` does.
+    """
+    pulse = rx()
+    negative = pulse.model_copy(update={"relative_phase": np.pi})
+    sequences = [
+        PulseSequence(
+            [
+                ("q0/drive", pulse),
+                ("q0/drive", negative),
+                ("q0/drive", VirtualZ(phase=phase)),
+                ("q0/drive", rx().model_copy(update={"relative_phase": np.pi / 2})),
+            ]
+        )
+        | readouts([0])
+        for phase in (0.0, np.pi / 2, -np.pi)
+    ]
+    opts = options(AveragingMode.SINGLESHOT, acquisition_type)
+
+    results = connected.play(classified(configs), sequences, opts, [])
+
+    assert len(results) == len(sequences)
+    check(results, opts, [])
+
+
+def test_phase_with_probe_sweep(connected, configs):  # noqa: F811
+    """A real-time phase given before a near-time probe frequency, of other size."""
+    sequence, pulses = second_rotation([0])
+    sweepers = [
+        [Sweeper(parameter=Parameter.relative_phase, values=PHASES, pulses=pulses)],
+        frequencies(configs, ["q0/probe"], points=3),
+    ]
+    opts = options(AveragingMode.SINGLESHOT)
+
+    results = connected.play(configs, [sequence], opts, sweepers)
+
+    check(results, opts, sweepers)
