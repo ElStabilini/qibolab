@@ -17,7 +17,7 @@ from pydantic import (
 )
 from pydantic_core import core_schema
 
-from .components import ChannelConfig, Config
+from .components import BuiltinConfig, Config
 from .execution_parameters import ConfigUpdate, ExecutionParameters, Update
 from .identifier import QubitId, QubitPairId
 from .native import SingleQubitNatives, TwoQubitNatives
@@ -28,6 +28,8 @@ __all__ = ["ConfigKinds", "Parameters"]
 
 def update_configs(configs: dict[str, Config], updates: list[ConfigUpdate]):
     """Apply updates to configs in place.
+
+    Updated configs are validated, thus unknown fields and invalid values are rejected.
 
     Args:
         configs: configs to update. Maps component name to respective config.
@@ -44,7 +46,9 @@ def update_configs(configs: dict[str, Config], updates: list[ConfigUpdate]):
                     raise ValueError(
                         f"Cannot update configuration for unknown component {name}"
                     )
-            configs[name] = replace(configs[name], **changes)
+            config = configs[name]
+            # validate, to reject unknown fields and invalid values
+            configs[name] = type(config).model_validate(config.model_dump() | changes)
 
 
 class Settings(Model):
@@ -128,7 +132,7 @@ This is assumed to always be in its serialized form.
 """
 
 _ChannelConfigT = UnionType | type[Config]
-_BUILTIN_CONFIGS: tuple[_ChannelConfigT, ...] = (ChannelConfig,)
+_BUILTIN_CONFIGS: tuple[_ChannelConfigT, ...] = (BuiltinConfig,)
 
 
 class ConfigKinds:
