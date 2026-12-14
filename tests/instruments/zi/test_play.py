@@ -433,7 +433,7 @@ RX = 48
 """Duration of the ``RX`` pulse of the duration sweeps, in ns."""
 
 WAITS = np.arange(16, 56, 8)
-"""Swept durations, on the 8 ns grid, which a swept readout start must be on."""
+"""Swept durations, in ns."""
 
 
 def rx() -> Pulse:

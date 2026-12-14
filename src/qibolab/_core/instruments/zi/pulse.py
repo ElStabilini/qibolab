@@ -47,7 +47,9 @@ def waveform(pulses: Pulses, envelope: Envelope, duration: float) -> PulseFuncti
     key = (envelope, duration)
     if key not in pulses:
         pulses[key] = qibolab_envelope(
-            length=duration * NS, envelope=envelope.model_dump(mode="json")
+            length=duration * NS,
+            envelope=envelope.model_dump(mode="json"),
+            can_compress=True,
         )
     return pulses[key]
 
@@ -134,6 +136,9 @@ def play(
                 **({"increment_oscillator_phase": -op.phase} | kwargs),
             )
         elif isinstance(op, Readout) and configs[id].kernel is None:
+            # the SHFQA can only move a readout on the 8 ns grid
+            if id in sections and any(o.id in swept for o in sequence.channel(id)):
+                after[id] = [sections.pop(id).uid]
             section(id).play(
                 probe,
                 pulse=waveform(pulses, op.probe.envelope, op.probe.duration),
