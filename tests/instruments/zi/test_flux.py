@@ -8,7 +8,7 @@ pytest.importorskip("laboneq")
 from qibolab._core.execution_parameters import AcquisitionType, AveragingMode
 from qibolab._core.instruments.zi.controller import calibration
 from qibolab._core.instruments.zi.sweep import split
-from qibolab._core.pulses import Delay, Pulse, Rectangular
+from qibolab._core.pulses import Delay, Pulse, Rectangular, Snz, VirtualZ
 from qibolab._core.sequence import PulseSequence
 from qibolab._core.sweeper import Parameter, Sweeper
 
@@ -221,10 +221,13 @@ WAITS_MAX = 80
 )
 def test_chevron(connected, configs, acquisition_type):  # noqa: F811
     """Duration of the flux pulse and of the delays, then its amplitude, as
-    ``chevron_signal`` (integration) and ``chevron`` (discrimination)."""
+    ``chevron_signal`` (integration) and ``chevron`` (discrimination).
+
+    The durations move the readout off the 8 ns grid, as qibocal's do.
+    """
     sequence, pulse, wait = chevron(0, 1)
     sweepers = [
-        [duration([pulse, wait], np.arange(16, WAITS_MAX, 16))],
+        [duration([pulse, wait], np.arange(10, WAITS_MAX, 2))],
         [amplitude([pulse])],
     ]
     opts = options(AveragingMode.CYCLIC).model_copy(
@@ -239,7 +242,9 @@ def test_chevron(connected, configs, acquisition_type):  # noqa: F811
 def test_t1_flux(connected, configs):  # noqa: F811
     """Flux amplitude, then the wait, on a flux pulse starting at 0 ns, as ``t1_flux``.
 
-    The wait is a ``Delay`` before the readout and the flux pulse during it.
+    The wait is a ``Delay`` before the readout and the flux pulse during it. Its
+    range, up to 20 us, fits in the HDAWG waveform memory only because the flux
+    pulses are compressed.
     """
     sequence = PulseSequence()
     delays, pulses = [], []
@@ -250,7 +255,10 @@ def test_t1_flux(connected, configs):  # noqa: F811
         sequence += [(f"q{q}/acquisition", delay), (f"q{q}/acquisition", readout())]
         delays.append(delay)
         pulses.append(pulse)
-    sweepers = [[amplitude(pulses)], [duration(delays + pulses, np.arange(0, 80, 16))]]
+    amplitudes = Sweeper(
+        parameter=Parameter.amplitude, values=np.linspace(0, 0.3, 7), pulses=pulses
+    )
+    sweepers = [[amplitudes], [duration(delays + pulses, np.arange(0, 20_001, 1000))]]
     opts = discrimination(AveragingMode.SINGLESHOT)
 
     results = connected.play(configs, [sequence], opts, sweepers)
@@ -296,3 +304,92 @@ def test_flux_pulse_output(connected, configs, monkeypatch):  # noqa: F811
     flux = start(compiled[0], connected, "q0/flux")
     drive = start(compiled[0], connected, "q0/drive")
     assert flux - drive == pytest.approx(RX)
+
+
+@pytest.mark.parametrize("swept", [False, True], ids=["fixed", "swept"])
+def test_readout_start(connected, configs, monkeypatch, swept):  # noqa: F811
+    """A readout after an off-grid delay starts exactly at its end, unless the delay
+    is swept: the SHFQA then starts it at the next point of the 8 ns grid."""
+    wait = Delay(duration=50)
+    sequence = PulseSequence([("q0/acquisition", wait), ("q0/acquisition", readout())])
+    sweepers = [[duration([wait], np.array([50]))]] if swept else []
+    compiled = []
+    compile = connected.session.compile
+    monkeypatch.setattr(
+        connected.session,
+        "compile",
+        lambda experiment: compiled.append(compile(experiment)) or compiled[-1],
+    )
+
+    connected.play(configs, [sequence], options(AveragingMode.CYCLIC), sweepers)
+
+    assert start(compiled[0], connected, "q0/probe") == pytest.approx(
+        56 if swept else 50
+    )
+
+
+def cz_sequence(setup: str, pulse: Pulse) -> tuple[PulseSequence, VirtualZ]:
+    """The ``create_sequence`` of qibocal's CZ optimizations, q1 controlling q0.
+
+    The flux pulse plays between two ``Align``, and a ``VirtualZ`` on q0, swept in
+    phase, precedes its last pi/2 pulse.
+    """
+    sequence = PulseSequence([("q0/drive", rx())])
+    if setup == "X":
+        sequence += [("q1/drive", rx())]
+    wait = Delay(duration=8)
+    sequence |= PulseSequence(
+        [("q1/flux", wait), ("q1/flux", pulse), ("q1/flux", wait)]
+    )
+    vz = VirtualZ(phase=0.0)
+    sequence += [("q0/drive", vz)]
+    sequence |= PulseSequence([("q0/drive", rx())])
+    sequence |= PulseSequence([(f"q{q}/acquisition", readout()) for q in (0, 1)])
+    return sequence, vz
+
+
+def phases(vzs) -> Sweeper:
+    values = np.linspace(0, 2 * np.pi, 5)
+    return Sweeper(parameter=Parameter.phase, values=values, pulses=vzs)
+
+
+def snz(ratio: float = 0.5) -> Pulse:
+    return Pulse(
+        duration=60, amplitude=0.3, envelope=Snz(t_idling=4, b_amplitude=ratio)
+    )
+
+
+def test_snz_optimize(connected, configs):  # noqa: F811
+    """One sequence per Snz ratio and setup, the amplitude of all their flux pulses
+    and the phase of all their ``VirtualZ`` swept, as ``snz_optimize``."""
+    sequences, pulses, vzs = [], [], []
+    for ratio in (0.2, 0.5, 0.8):
+        for setup in "IX":
+            pulse = snz(ratio)
+            sequence, vz = cz_sequence(setup, pulse)
+            sequences.append(sequence)
+            pulses.append(pulse)
+            vzs.append(vz)
+    sweepers = [[amplitude(pulses)], [phases(vzs)]]
+    opts = discrimination(AveragingMode.CYCLIC)
+
+    results = connected.play(configs, sequences, opts, sweepers)
+
+    _check(results, sequences, opts.results_shape(sweepers))
+
+
+def test_optimize(connected, configs):  # noqa: F811
+    """Duration and amplitude of an Snz flux pulse, then the phase of the
+    ``VirtualZ``, as ``optimize``."""
+    pulse = snz()
+    sequence, vz = cz_sequence("X", pulse)
+    sweepers = [
+        [duration([pulse], np.arange(40, 61, 2))],
+        [amplitude([pulse])],
+        [phases([vz])],
+    ]
+    opts = discrimination(AveragingMode.CYCLIC)
+
+    results = connected.play(configs, [sequence], opts, sweepers)
+
+    _check(results, [sequence], opts.results_shape(sweepers))

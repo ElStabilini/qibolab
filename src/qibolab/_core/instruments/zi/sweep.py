@@ -33,6 +33,8 @@ SUPPORTED = {
     Parameter.offset: {Target.FLUX},
     Parameter.amplitude: {Target.DRIVE, Target.FLUX, Target.PROBE, Target.READOUT},
     Parameter.duration: {Target.DRIVE, Target.FLUX, Target.PROBE, Target.DELAY},
+    Parameter.relative_phase: {Target.DRIVE},
+    Parameter.phase: {Target.DRIVE},
 }
 """Targets that each parameter can be swept on."""
 
@@ -104,8 +106,9 @@ def _parameter(
       in ``calibration``, as an intermediate frequency;
     - offset of a DC channel: it replaces its ``voltage_offset`` in ``calibration``,
       so the values are absolute;
-    - amplitude and duration of an operation: it is recorded in ``swept``, to be used
-      when the operation is played.
+    - amplitude, duration and phases of an operation: it is recorded in ``swept``, to
+      be used when the operation is played; phases with their sign flipped, as in
+      :func:`.pulse.play`.
     """
     if parameter is Parameter.frequency:
         lo = configs[channels[target].lo].frequency
@@ -117,6 +120,10 @@ def _parameter(
         return calibration[target].voltage_offset
     if parameter is Parameter.amplitude:
         key = "amplitude"
+    elif parameter is Parameter.relative_phase:
+        key, values = "phase", -values
+    elif parameter is Parameter.phase:
+        key, values = "increment_oscillator_phase", -values
     else:
         key, values = "time" if isinstance(target, Delay) else "length", values * NS
     swept.setdefault(target.id, {})[key] = SweepParameter(values=values)
