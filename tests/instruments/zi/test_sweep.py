@@ -6,7 +6,7 @@ import pytest
 pytest.importorskip("laboneq")
 
 from qibolab._core.instruments.zi.controller import calibration
-from qibolab._core.instruments.zi.sweep import split
+from qibolab._core.instruments.zi.sweep import SUPPORTED, Target, split
 from qibolab._core.pulses import Delay, Pulse, Readout, Rectangular
 from qibolab._core.sequence import PulseSequence
 from qibolab._core.sweeper import Parameter, Sweeper
@@ -79,6 +79,101 @@ def test_split(channels, configs):  # noqa: F811
     assert calib["q0/probe"].oscillator.frequency is near[1][0]
     # the acquisition demodulates with the swept probe oscillator
     assert calib["q0/acquisition"].oscillator is calib["q0/probe"].oscillator
+
+
+ROUTES = [
+    (Parameter.frequency, Target.DRIVE, True),
+    (Parameter.frequency, Target.PROBE, False),
+    (Parameter.offset, Target.FLUX, False),
+    (Parameter.amplitude, Target.DRIVE, True),
+    (Parameter.amplitude, Target.FLUX, True),
+    (Parameter.amplitude, Target.PROBE, False),
+    (Parameter.amplitude, Target.READOUT, False),
+    (Parameter.duration, Target.DRIVE, True),
+    (Parameter.duration, Target.FLUX, True),
+    (Parameter.duration, Target.PROBE, False),
+    (Parameter.duration, Target.DELAY, True),
+]
+"""Expected execution type of each supported sweep, written out independently."""
+
+
+def targets() -> tuple[PulseSequence, dict[Target, object]]:
+    """One operation of each kind on ``q0``, and the channel of each kind."""
+    pulse = Pulse(duration=40, amplitude=0.5, envelope=Rectangular())
+    ops = {
+        Target.DRIVE: ("q0/drive", pulse.new()),
+        Target.PROBE: ("q0/probe", pulse.new()),
+        Target.FLUX: ("q0/flux", pulse.new()),
+        Target.DELAY: ("q0/acquisition", Delay(duration=40)),
+        Target.READOUT: ("q0/acquisition", sequence()[2]),
+    }
+    return PulseSequence(list(ops.values())), ops
+
+
+def test_routes_cover_supported():
+    """The routes below are exactly the supported sweeps."""
+    supported = {(p, t) for p, targets in SUPPORTED.items() for t in targets}
+    assert {(p, t) for p, t, _ in ROUTES} == supported
+
+
+@pytest.mark.parametrize(
+    "parameter,target,real_time",
+    ROUTES,
+    ids=[f"{p.name}-{t.name.lower()}" for p, t, _ in ROUTES],
+)
+def test_routing(channels, configs, parameter, target, real_time):  # noqa: F811
+    """Each supported sweep alone lands in the expected loop."""
+    calib = calibration(IDS + ["q0/flux"], channels, INSTRUMENTS, configs)
+    seq, ops = targets()
+    id, op = ops[target]
+    values = np.array([0.1, 0.2])
+    if parameter in (Parameter.frequency, Parameter.offset):
+        sweeper = Sweeper(parameter=parameter, values=values, channels=[id])
+    else:
+        sweeper = Sweeper(parameter=parameter, values=values, pulses=[op])
+
+    near, real, axes = split([[sweeper]], [seq], channels, configs, calib, {})
+
+    assert (len(real), len(near)) == ((1, 0) if real_time else (0, 1))
+    assert axes == ([None, 0] if real_time else [0, None])
+
+
+def test_routing_mixed_group(channels, configs):  # noqa: F811
+    """A group mixing a real-time and a near-time sweep goes to near time whole."""
+    calib = calibration(IDS, channels, INSTRUMENTS, configs)
+    seq, pulse, readout = sequence()
+    values = np.array([0.1, 0.5])
+    amplitudes = [
+        Sweeper(parameter=Parameter.amplitude, values=values, pulses=[pulse]),
+        Sweeper(parameter=Parameter.amplitude, values=values, pulses=[readout]),
+    ]
+    swept = {}
+
+    near, real, axes = split([amplitudes], [seq], channels, configs, calib, swept)
+
+    assert len(real) == 0 and axes == [0, None]
+    assert near[0] == [swept[pulse.id]["amplitude"], swept[readout.id]["amplitude"]]
+
+
+def test_routing_unsupported(channels, configs):  # noqa: F811
+    """Sweeps missing from the table raise, naming the parameter and the target."""
+    calib = calibration(IDS + ["q0/flux"], channels, INSTRUMENTS, configs)
+    seq, ops = targets()
+    values = np.array([0.1, 0.2])
+    for parameter, target in [
+        (Parameter.frequency, Target.FLUX),
+        (Parameter.offset, Target.DRIVE),
+        (Parameter.duration, Target.READOUT),
+        (Parameter.relative_phase, Target.DRIVE),
+    ]:
+        id, op = ops[target]
+        if parameter in (Parameter.frequency, Parameter.offset):
+            sweeper = Sweeper(parameter=parameter, values=values, channels=[id])
+        else:
+            sweeper = Sweeper(parameter=parameter, values=values, pulses=[op])
+        match = f"{parameter.name} of a {target.name.lower()}"
+        with pytest.raises(NotImplementedError, match=match):
+            split([[sweeper]], [seq], channels, configs, calib, {})
 
 
 def _nested(channels, configs, values):  # noqa: F811
