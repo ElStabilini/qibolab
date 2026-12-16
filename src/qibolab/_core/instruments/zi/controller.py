@@ -450,7 +450,8 @@ class ZiController(Controller):
                         configs,
                         swept,
                         pulses,
-                        options.acquisition_type is AcquisitionType.DISCRIMINATION,
+                        options.acquisition_type,
+                        self.sampling_rate,
                     )
                 with experiment.section():
                     for id in ids:

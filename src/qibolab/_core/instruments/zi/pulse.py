@@ -6,6 +6,7 @@ from laboneq.simple import Experiment, Section, pulse_library
 from pydantic import TypeAdapter
 
 from qibolab._core.components import Channel, Config, DcChannel, IqChannel
+from qibolab._core.execution_parameters import AcquisitionType
 from qibolab._core.identifier import ChannelId
 from qibolab._core.pulses import (
     Align,
@@ -67,6 +68,32 @@ def kernel(pulses: Pulses, duration: float, angle: float) -> PulseFunctional:
     return pulses[key]
 
 
+def custom_kernel(
+    pulses: Pulses,
+    id: ChannelId,
+    weights: np.ndarray,
+    duration: float,
+    angle: float,
+    sampling_rate: float,
+):
+    """Custom integration ``weights`` of the acquisition channel ``id``.
+
+    They are the qibolab kernel ``k``, applied as ``sum(k * s)`` to the signal ``s``
+    demodulated at the probe's intermediate frequency.
+    """
+    if len(weights) != round(duration * sampling_rate):
+        raise ValueError(
+            f"Integration kernel of '{id}' has {len(weights)} samples, while the "
+            f"acquisition lasts {round(duration * sampling_rate)}."
+        )
+    key = (id, angle)
+    if key not in pulses:
+        pulses[key] = pulse_library.sampled_pulse(
+            samples=np.asarray(weights) * np.exp(-1j * angle)
+        )
+    return pulses[key]
+
+
 def play(
     experiment: Experiment,
     sequence: PulseSequence,
@@ -74,7 +101,8 @@ def play(
     configs: dict[str, Config],
     swept: Swept,
     pulses: Pulses,
-    discriminate: bool = False,
+    acquisition_type: AcquisitionType,
+    sampling_rate: float,
 ) -> None:
     """Add the operations of ``sequence`` to the current section of ``experiment``.
 
@@ -84,9 +112,10 @@ def play(
     that further operations go into the next one.
 
     A pulse on a DC channel (flux) has no phase. A :class:`Readout` plays its probe
-    pulse and acquires at the same time, integrating with unit weights (custom kernels
-    are not supported), or rotated by the ``iq_angle`` of the channel when
-    ``discriminate`` is set. A delay on an acquisition channel also delays its probe
+    pulse and acquires at the same time, integrating with the ``kernel`` of the
+    channel, sampled at ``sampling_rate``, or with unit weights when it has none or
+    when acquiring RAW traces; when discriminating, the weights also rotate by the
+    ``iq_angle`` of the channel. A delay on an acquisition channel also delays its probe
     channel, to keep them aligned. Swept arguments are taken from ``swept``, by the id
     of the operation. LabOne Q pulses are taken from ``pulses``, and added to it when
     missing, so that all the sequences of an experiment share them.
@@ -123,22 +152,28 @@ def play(
                 pulse=waveform(pulses, op.envelope, op.duration),
                 **({"amplitude": op.amplitude} | phase | kwargs),
             )
-        elif isinstance(op, Readout) and configs[id].kernel is None:
+        elif isinstance(op, Readout):
             section(id).play(
                 probe,
                 pulse=waveform(pulses, op.probe.envelope, op.probe.duration),
                 phase=op.probe.relative_phase,
                 **({"amplitude": op.probe.amplitude} | kwargs),
             )
-            section(id).acquire(
-                id,
-                handle=str(op.id),
-                kernel=(
-                    kernel(pulses, op.acquisition.duration, configs[id].iq_angle or 0.0)
-                    if discriminate
-                    else waveform(pulses, Rectangular(), op.acquisition.duration)
-                ),
-            )
+            config, duration = configs[id], op.acquisition.duration
+            discriminate = acquisition_type is AcquisitionType.DISCRIMINATION
+            angle = (config.iq_angle or 0.0) if discriminate else 0.0
+            if (
+                config.kernel is not None
+                and acquisition_type is not AcquisitionType.RAW
+            ):
+                weights = custom_kernel(
+                    pulses, id, config.kernel, duration, angle, sampling_rate
+                )
+            elif discriminate:
+                weights = kernel(pulses, duration, angle)
+            else:
+                weights = waveform(pulses, Rectangular(), duration)
+            section(id).acquire(id, handle=str(op.id), kernel=weights)
             # a section that acquires may play only once per signal
             after[id] = [sections.pop(id).uid]
         else:
