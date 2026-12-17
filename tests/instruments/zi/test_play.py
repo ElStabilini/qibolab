@@ -727,7 +727,6 @@ def test_unsupported(connected, configs):  # noqa: F811
     with pytest.raises(NotImplementedError, match="frequency of a flux"):
         connected.play(configs, [sequence], opts, [[flux]])
     for update in (
-        {"fast_reset": True},
         {"averaging_mode": AveragingMode.SEQUENTIAL},
         {"acquisition_type": AcquisitionType.RAW},
     ):

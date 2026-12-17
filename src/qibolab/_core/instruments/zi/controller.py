@@ -408,8 +408,6 @@ class ZiController(Controller):
             raise NotImplementedError(f"{options.acquisition_type} is not supported.")
         if options.averaging_mode not in _AVERAGING:
             raise NotImplementedError(f"{options.averaging_mode} is not supported.")
-        if options.fast_reset:
-            raise NotImplementedError("Fast reset is not supported.")
 
         ids = signals(self.channels, sequences)
         calib = calibration(ids, self.channels, self.instruments, configs)
