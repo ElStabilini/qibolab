@@ -60,6 +60,7 @@ _AVERAGING = {
 _ACQUISITION = {
     AcquisitionType.INTEGRATION: lq.AcquisitionType.INTEGRATION,
     AcquisitionType.DISCRIMINATION: lq.AcquisitionType.DISCRIMINATION,
+    AcquisitionType.RAW: lq.AcquisitionType.RAW,
 }
 
 _INSTRUMENT_CLASSES = {"HDAWG": HDAWG, "SHFSG": SHFSG, "SHFQA": SHFQA}
@@ -244,9 +245,9 @@ def calibration(
             id,
             Oscillator(
                 frequency=configs[id].frequency - lo(id).frequency,
-                modulation_type=ModulationType.SOFTWARE
-                if software
-                else ModulationType.HARDWARE,
+                modulation_type=(
+                    ModulationType.SOFTWARE if software else ModulationType.HARDWARE
+                ),
             ),
         )
 
@@ -273,6 +274,15 @@ def calibration(
                 range=configs[channels[id].lo].power,
             )
     return calib
+
+
+def intermediate_frequency(
+    id: ChannelId, channels: dict[ChannelId, Channel], configs: dict[str, Config]
+) -> float:
+    """Configured intermediate frequency of the probe of the acquisition channel
+    ``id``, in Hz."""
+    probe = channels[id].probe
+    return configs[probe].frequency - configs[channels[probe].lo].frequency
 
 
 class ZiController(Controller):
@@ -393,13 +403,16 @@ class ZiController(Controller):
         the instruments' memory; the ones on a software-modulated channel (probe) and
         on a DC channel (flux offset) run in near time, around it. After an offset
         sweep, the swept DC channels are set back to their configured offsets.
-        :attr:`AcquisitionType.INTEGRATION` and :attr:`AcquisitionType.DISCRIMINATION`
-        are supported, with cyclic or single-shot averaging.
         """
         if options.acquisition_type not in _ACQUISITION:
             raise NotImplementedError(f"{options.acquisition_type} is not supported.")
         if options.averaging_mode not in _AVERAGING:
             raise NotImplementedError(f"{options.averaging_mode} is not supported.")
+        if (
+            options.acquisition_type is AcquisitionType.RAW
+            and options.averaging_mode is AveragingMode.SINGLESHOT
+        ):
+            raise NotImplementedError("Single-shot RAW acquisition is not supported.")
         if options.fast_reset:
             raise NotImplementedError("Fast reset is not supported.")
 
@@ -437,7 +450,8 @@ class ZiController(Controller):
                         configs,
                         swept,
                         pulses,
-                        options.acquisition_type is AcquisitionType.DISCRIMINATION,
+                        options.acquisition_type,
+                        self.sampling_rate,
                     )
                 with experiment.section():
                     for id in ids:
@@ -455,8 +469,12 @@ class ZiController(Controller):
         )
         return {
             acquisition.id: results.parse(
-                data.get_data(str(acquisition.id)), options, axes
+                data.get_data(str(acquisition.id)),
+                options,
+                axes,
+                intermediate_frequency(id, self.channels, configs),
+                self.sampling_rate,
             )
             for sequence in sequences
-            for _, acquisition in sequence.acquisitions
+            for id, acquisition in sequence.acquisitions
         }
