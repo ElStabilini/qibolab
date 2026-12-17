@@ -300,6 +300,12 @@ class ZiController(Controller):
 
     With ``False``, :meth:`disconnect` sets the offset of every DC channel to 0.
     """
+    reset_oscillator_phase: bool = True
+    """Reset the oscillator phases at every shot and real-time sweep point.
+
+    It is LabOne Q's ``reset_oscillator_phase``, set on the innermost real-time loop.
+    The phase of the LOs can't be reset.
+    """
 
     _session: Session | None = None
 
@@ -392,7 +398,9 @@ class ZiController(Controller):
         acquisition loop, the outermost one split in chunks when it does not fit in
         the instruments' memory; the ones on a software-modulated channel (probe) and
         on a DC channel (flux offset) run in near time, around it. After an offset
-        sweep, the swept DC channels are set back to their configured offsets.
+        sweep, the swept DC channels are set back to their configured offsets. With
+        :attr:`reset_oscillator_phase`, the innermost real-time loop resets the
+        oscillator phases at every step, i.e. at every shot and sweep point.
         :attr:`AcquisitionType.INTEGRATION` and :attr:`AcquisitionType.DISCRIMINATION`
         are supported, with cyclic or single-shot averaging.
         """
@@ -418,12 +426,19 @@ class ZiController(Controller):
                     count=options.nshots,
                     averaging_mode=_AVERAGING[options.averaging_mode],
                     acquisition_type=_ACQUISITION[options.acquisition_type],
+                    reset_oscillator_phase=self.reset_oscillator_phase
+                    and len(real) == 0,
                 )
             )
             for i, group in enumerate(real):
                 # LabOne Q splits the outermost sweep when it exceeds the memory
                 stack.enter_context(
-                    experiment.sweep(parameter=group, auto_chunking=i == 0)
+                    experiment.sweep(
+                        parameter=group,
+                        auto_chunking=i == 0,
+                        reset_oscillator_phase=self.reset_oscillator_phase
+                        and i == len(real) - 1,
+                    )
                 )
             pulses: pulse.Pulses = {}
             for sequence in sequences:
