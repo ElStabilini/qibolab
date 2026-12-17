@@ -6,14 +6,18 @@ from dataclasses import dataclass
 from typing import Literal
 
 import laboneq.simple as lq
+import numpy as np
 from laboneq.dsl.device import DeviceSetup, create_connection
 from laboneq.dsl.device.instruments import HDAWG, PQSC, SHFQA, SHFSG
 from laboneq.simple import (
     Calibration,
     Experiment,
     ExperimentSignal,
+    ExponentialCompensation,
+    FIRCompensation,
     ModulationType,
     Oscillator,
+    Precompensation,
     Session,
     SignalCalibration,
 )
@@ -24,8 +28,11 @@ from qibolab._core.components import (
     Channel,
     Config,
     DcChannel,
+    ExponentialFilter,
+    FiniteImpulseResponseFilter,
     IqChannel,
 )
+from qibolab._core.components.filters import Filter
 from qibolab._core.execution_parameters import (
     AcquisitionType,
     AveragingMode,
@@ -46,6 +53,15 @@ SAMPLING_RATE = 2.0
 
 HDAWG_SAMPLING_RATE = 2.4
 """Sampling rate in GSps of an HDAWG in a setup without SHF instruments."""
+
+EXPONENTIALS = 8
+"""Exponential filters of an HDAWG output."""
+
+FIR_SINGLE_TAPS = 8
+"""Taps of the HDAWG FIR filter set one by one; each further coefficient sets a pair."""
+
+FIR_TAPS = 72
+"""Taps of the HDAWG FIR filter, from 40 coefficients."""
 
 PQSC_UID = "pqsc"
 """Uid of the PQSC in the LabOne Q device setup."""
@@ -216,6 +232,64 @@ def signals(
     return sorted(used | probes | dc)
 
 
+def sampling_rate(instruments: dict[str, ZiInstrument]) -> float:
+    """Sampling rate of the instruments in GSps.
+
+    As LabOne Q does, all the instruments run at the SHF rate when any SHF instrument
+    is present; HDAWGs on their own run at their native rate.
+    """
+    if all(i.kind == "HDAWG" for i in instruments.values()):
+        return HDAWG_SAMPLING_RATE
+    return SAMPLING_RATE
+
+
+def _fir(coefficients: list[float]) -> list[float]:
+    """HDAWG FIR coefficients closest to the taps ``coefficients``.
+
+    The first :data:`FIR_SINGLE_TAPS` taps are set one by one; each further
+    coefficient sets two consecutive taps, so those taps are averaged in pairs. The sum
+    of the taps (the DC gain) is unchanged.
+    """
+    if len(coefficients) > FIR_TAPS:
+        raise ValueError(
+            f"The HDAWG FIR filter has {FIR_TAPS} taps, {len(coefficients)} given."
+        )
+    pairs = coefficients[FIR_SINGLE_TAPS:]
+    pairs = np.reshape(pairs + [0.0] * (len(pairs) % 2), (-1, 2)).mean(axis=1)
+    return coefficients[:FIR_SINGLE_TAPS] + pairs.tolist()
+
+
+def precompensation(
+    filters: list[Filter], sampling_rate: float
+) -> Precompensation | None:
+    """HDAWG precompensation applying ``filters``, ``None`` without filters.
+
+    The HDAWG exponential filter is the same as :class:`ExponentialFilter`, with its
+    time constant in s instead of samples at ``sampling_rate`` (GSps). The FIR taps
+    are mapped by :func:`_fir`. The HDAWG has up to :data:`EXPONENTIALS` exponential
+    filters and one FIR filter.
+    """
+    exponentials = [f for f in filters if isinstance(f, ExponentialFilter)]
+    firs = [f for f in filters if isinstance(f, FiniteImpulseResponseFilter)]
+    if len(exponentials) > EXPONENTIALS or len(firs) > 1:
+        raise NotImplementedError(
+            f"An HDAWG output has up to {EXPONENTIALS} exponential filters and 1 FIR "
+            f"filter: {len(exponentials)} and {len(firs)} given."
+        )
+    if len(filters) == 0:
+        return None
+    return Precompensation(
+        exponential=[
+            ExponentialCompensation(
+                timeconstant=f.tau / sampling_rate * pulse.NS, amplitude=f.amplitude
+            )
+            for f in exponentials
+        ]
+        or None,
+        FIR=FIRCompensation(coefficients=_fir(firs[0].coefficients)) if firs else None,
+    )
+
+
 def calibration(
     ids: list[ChannelId],
     channels: dict[ChannelId, Channel],
@@ -225,9 +299,7 @@ def calibration(
     """Build the LabOne Q calibration of the channels ``ids`` from their configs.
 
     Channels with the same LO name share the LO, and its ``power`` is their output
-    range. An acquisition channel shares the
-    oscillator of its probe channel, which is software-modulated, and carries the
-    discrimination threshold.
+    range.
     """
     los: dict[str, Oscillator] = {}
     oscillators: dict[ChannelId, Oscillator] = {}
@@ -254,10 +326,12 @@ def calibration(
     for id in ids:
         channel, config = channels[id], configs[id]
         if isinstance(channel, DcChannel):
-            if len(config.filters) > 0:
-                raise NotImplementedError(f"Filters on '{id}' are not supported.")
             calib[id] = SignalCalibration(
-                voltage_offset=config.offset, range=config.power_range
+                voltage_offset=config.offset,
+                range=config.power_range,
+                precompensation=precompensation(
+                    config.filters, sampling_rate(instruments)
+                ),
             )
         elif isinstance(channel, AcquisitionChannel):
             calib[id] = SignalCalibration(
@@ -305,14 +379,8 @@ class ZiController(Controller):
 
     @property
     def sampling_rate(self) -> float:
-        """Sampling rate of the instruments in GSps.
-
-        As LabOne Q does, all the instruments run at the SHF rate when any SHF
-        instrument is present; HDAWGs on their own run at their native rate.
-        """
-        if all(i.kind == "HDAWG" for i in self.instruments.values()):
-            return HDAWG_SAMPLING_RATE
-        return SAMPLING_RATE
+        """Sampling rate of the instruments in GSps, see :func:`sampling_rate`."""
+        return sampling_rate(self.instruments)
 
     @property
     def is_connected(self) -> bool:
@@ -344,7 +412,7 @@ class ZiController(Controller):
         if not self.keep_dc_offsets_on:
             self._set_dc_offsets(
                 {
-                    id: 0.0
+                    id: SignalCalibration(voltage_offset=0.0)
                     for id, ch in self.channels.items()
                     if isinstance(ch, DcChannel)
                 }
@@ -362,17 +430,17 @@ class ZiController(Controller):
         experiment.set_calibration(calib)
         return experiment
 
-    def _set_dc_offsets(self, offsets: dict[ChannelId, float]) -> None:
-        """Set the offsets of the DC channels in ``offsets``.
+    def _set_dc_offsets(self, offsets: dict[ChannelId, SignalCalibration]) -> None:
+        """Apply the calibrations ``offsets`` of DC channels: offset and precompensation.
 
-        A mapped signal's ``voltage_offset`` is applied when the experiment is
-        initialized, so an experiment with an empty real-time loop is enough.
+        A mapped signal's calibration is applied when the experiment is initialized,
+        so an experiment with an empty real-time loop is enough.
         """
         if len(offsets) == 0:
             return
         calib = Calibration()
-        for id, offset in offsets.items():
-            calib[id] = SignalCalibration(voltage_offset=offset)
+        for id, signal in offsets.items():
+            calib[id] = signal
         experiment = self._experiment(list(offsets), calib)
         with experiment.acquire_loop_rt(count=1):
             pass
@@ -451,7 +519,10 @@ class ZiController(Controller):
         data = self.session.run(self.session.compile(experiment))
         self._set_dc_offsets(
             {
-                id: configs[id].offset
+                id: SignalCalibration(
+                    voltage_offset=configs[id].offset,
+                    precompensation=calib[id].precompensation,
+                )
                 for group in sweepers
                 for sweeper in group
                 if sweeper.parameter is Parameter.offset
