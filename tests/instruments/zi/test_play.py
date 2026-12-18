@@ -7,6 +7,7 @@ import pytest
 
 pytest.importorskip("laboneq")
 
+from laboneq.dsl.experiment.section import AcquireLoopRt, Section, Sweep
 from laboneq.simulator.output_simulator import OutputSimulator
 
 from qibolab._core.execution_parameters import (
@@ -14,6 +15,7 @@ from qibolab._core.execution_parameters import (
     AveragingMode,
     ExecutionParameters,
 )
+from qibolab._core.instruments.zi import results as results_module
 from qibolab._core.instruments.zi.pulse import NS
 from qibolab._core.parameters import update_configs
 from qibolab._core.pulses import Delay, Gaussian, Pulse, Readout, Rectangular
@@ -302,6 +304,92 @@ def test_near_and_real_time_axes(connected, configs, averaging_mode):  # noqa: F
     for result in results.values():
         assert result.shape == opts.results_shape(sweepers)
         assert not np.isnan(result).any()
+
+
+@pytest.mark.parametrize(
+    "averaging_mode", [AveragingMode.CYCLIC, AveragingMode.SINGLESHOT]
+)
+def test_parallel_near_and_real_time(connected, configs, averaging_mode):  # noqa: F811
+    """A group mixing a real-time and a near-time sweep runs in near time.
+
+    The drive frequency can be swept in real time, the probe one cannot, so the
+    two are swept together in near time, nested in a real-time drive amplitude.
+    """
+    sequence = rabi([0])
+    amplitude = Sweeper(
+        parameter=Parameter.amplitude,
+        range=(0.0, 1.0, 0.25),
+        pulses=drive_pulses(sequence),
+    )
+    sweepers = [[amplitude], frequencies(configs, ["q0/drive", "q0/probe"], 3)]
+    opts = options(averaging_mode)
+
+    results = connected.play(configs, [sequence], opts, sweepers)
+
+    for result in results.values():
+        assert result.shape == opts.results_shape(sweepers)
+        assert not np.isnan(result).any()
+
+
+@pytest.mark.parametrize(
+    "averaging_mode", [AveragingMode.CYCLIC, AveragingMode.SINGLESHOT]
+)
+def test_result_axes(connected, channels, configs, monkeypatch, averaging_mode):  # noqa: F811
+    """The axes map handed to the parser is the layout LabOne Q really returns.
+
+    Real-time and near-time sweeps alternate, so LabOne Q reorders them: each axis
+    of its raw result must carry the values of the qibolab sweeper that the map
+    assigns to it (the shots for ``None``).
+    """
+    sequence = rabi([0])
+    readout = [ro for _, ro in sequence.acquisitions]
+    sweepers = [
+        [
+            Sweeper(
+                parameter=Parameter.amplitude,
+                values=np.linspace(0, 1, 2),
+                pulses=drive_pulses(sequence),
+            )
+        ],
+        frequencies(configs, ["q0/probe"], 3),
+        frequencies(configs, ["q0/drive"], 4),
+        [
+            Sweeper(
+                parameter=Parameter.amplitude,
+                values=np.linspace(0.1, 0.5, 5),
+                pulses=readout,
+            )
+        ],
+    ]
+    raw, maps = [], []
+    run, parse = connected.session.run, results_module.parse
+    monkeypatch.setattr(
+        connected.session, "run", lambda c: raw.append(run(c)) or raw[-1]
+    )
+    monkeypatch.setattr(
+        results_module,
+        "parse",
+        lambda d, o, axes, *args: maps.append(axes) or parse(d, o, axes, *args),
+    )
+    opts = options(averaging_mode)
+
+    result = connected.play(configs, [sequence], opts, sweepers)[readout[0].id]
+
+    assert result.shape == opts.results_shape(sweepers)
+    grids = raw[0].get_axis(str(readout[0].id))
+    # without single shots, the results have no shots axis
+    shots = averaging_mode is AveragingMode.SINGLESHOT
+    axes = [index for index in maps[0] if shots or index is not None]
+    assert len(grids) == len(axes)
+    for grid, index in zip(grids, axes):
+        if index is None:
+            assert len(grid) == NSHOTS
+            continue
+        (sweeper,) = sweepers[index]
+        values = sweeper.values
+        if sweeper.parameter is Parameter.frequency:
+            values = values - configs[channels[sweeper.channels[0]].lo].frequency
+        assert np.ravel(grid) == pytest.approx(values)
 
 
 def test_single_shot_classification(connected, configs):  # noqa: F811
@@ -627,17 +715,58 @@ def test_unsupported(connected, configs):  # noqa: F811
     for parameter, pulse in [
         (Parameter.duration_interpolated, drive),
         (Parameter.duration, sequence.acquisitions[0][1]),
+        (Parameter.relative_phase, drive),
     ]:
-        duration = Sweeper(parameter=parameter, values=np.array([40]), pulses=[pulse])
-        with pytest.raises(NotImplementedError, match="duration"):
-            connected.play(configs, [sequence], opts, [[duration]])
-    # the drive frequency is swept in real time, the probe one in near time
-    parallel = frequencies(configs, ["q0/drive", "q0/probe"])
-    with pytest.raises(NotImplementedError, match="real time"):
-        connected.play(configs, [sequence], opts, [parallel])
-    for update in (
-        {"fast_reset": True},
-        {"averaging_mode": AveragingMode.SEQUENTIAL},
-    ):
+        sweeper = Sweeper(parameter=parameter, values=np.array([40]), pulses=[pulse])
+        with pytest.raises(NotImplementedError, match=parameter.name):
+            connected.play(configs, [sequence], opts, [[sweeper]])
+    # a flux line has no oscillator
+    flux = Sweeper(
+        parameter=Parameter.frequency, values=np.array([1e6]), channels=["q0/flux"]
+    )
+    with pytest.raises(NotImplementedError, match="frequency of a flux"):
+        connected.play(configs, [sequence], opts, [[flux]])
+    for update in ({"averaging_mode": AveragingMode.SEQUENTIAL},):
         with pytest.raises(NotImplementedError):
             connected.play(configs, [sequence], opts.model_copy(update=update), [])
+
+
+def loops(experiment) -> list:
+    """Sweeps and acquire loop of an experiment, from the outermost."""
+    found = []
+    sections = list(experiment.sections)
+    while len(sections) > 0:
+        section = sections.pop(0)
+        if isinstance(section, (AcquireLoopRt, Sweep)):
+            found.append(section)
+        sections = [s for s in section.children if isinstance(s, Section)] + sections
+    return found
+
+
+@pytest.mark.parametrize("reset", [True, False])
+@pytest.mark.parametrize("sweeps", ["none", "rt", "rt_rt", "nt_rt"])
+def test_phase_reset(connected, configs, monkeypatch, reset, sweeps):  # noqa: F811
+    """Only the innermost real-time loop resets the oscillator phases."""
+    sequence, amplitude = swept_amplitude()
+    drives = frequencies(configs, [f"q{q}/drive" for q in range(NQUBITS)], 4)
+    probes = frequencies(configs, [f"q{q}/probe" for q in range(NQUBITS)], 4)
+    sweepers = {
+        "none": [],
+        "rt": [[amplitude]],
+        "rt_rt": [drives, [amplitude]],
+        "nt_rt": [probes, [amplitude]],
+    }[sweeps]
+    experiments = []
+    compile = connected.session.compile
+    monkeypatch.setattr(
+        connected.session,
+        "compile",
+        lambda experiment: experiments.append(experiment) or compile(experiment),
+    )
+    connected.reset_oscillator_phase = reset
+
+    connected.play(configs, [sequence], options(AveragingMode.CYCLIC), sweepers)
+
+    flags = [loop.reset_oscillator_phase for loop in loops(experiments[0])]
+    assert len(flags) == len(sweepers) + 1
+    assert flags == [False] * (len(flags) - 1) + [reset]
