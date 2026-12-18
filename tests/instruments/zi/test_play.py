@@ -7,6 +7,7 @@ import pytest
 
 pytest.importorskip("laboneq")
 
+from laboneq.dsl.experiment.section import AcquireLoopRt, Section, Sweep
 from laboneq.simulator.output_simulator import OutputSimulator
 
 from qibolab._core.execution_parameters import (
@@ -738,12 +739,52 @@ def test_unsupported(connected, configs):  # noqa: F811
             configs, [PulseSequence([("q0/flux", VirtualZ(phase=0.1))])], opts, []
         )
     for update in (
-        {"fast_reset": True},
         {"averaging_mode": AveragingMode.SEQUENTIAL},
         {"acquisition_type": AcquisitionType.RAW},
     ):
         with pytest.raises(NotImplementedError):
             connected.play(configs, [sequence], opts.model_copy(update=update), [])
+
+
+def loops(experiment) -> list:
+    """Sweeps and acquire loop of an experiment, from the outermost."""
+    found = []
+    sections = list(experiment.sections)
+    while len(sections) > 0:
+        section = sections.pop(0)
+        if isinstance(section, (AcquireLoopRt, Sweep)):
+            found.append(section)
+        sections = [s for s in section.children if isinstance(s, Section)] + sections
+    return found
+
+
+@pytest.mark.parametrize("reset", [True, False])
+@pytest.mark.parametrize("sweeps", ["none", "rt", "rt_rt", "nt_rt"])
+def test_phase_reset(connected, configs, monkeypatch, reset, sweeps):  # noqa: F811
+    """Only the innermost real-time loop resets the oscillator phases."""
+    sequence, amplitude = swept_amplitude()
+    drives = frequencies(configs, [f"q{q}/drive" for q in range(NQUBITS)], 4)
+    probes = frequencies(configs, [f"q{q}/probe" for q in range(NQUBITS)], 4)
+    sweepers = {
+        "none": [],
+        "rt": [[amplitude]],
+        "rt_rt": [drives, [amplitude]],
+        "nt_rt": [probes, [amplitude]],
+    }[sweeps]
+    experiments = []
+    compile = connected.session.compile
+    monkeypatch.setattr(
+        connected.session,
+        "compile",
+        lambda experiment: experiments.append(experiment) or compile(experiment),
+    )
+    connected.reset_oscillator_phase = reset
+
+    connected.play(configs, [sequence], options(AveragingMode.CYCLIC), sweepers)
+
+    flags = [loop.reset_oscillator_phase for loop in loops(experiments[0])]
+    assert len(flags) == len(sweepers) + 1
+    assert flags == [False] * (len(flags) - 1) + [reset]
 
 
 PHASES = np.linspace(0, 2 * np.pi, 5, endpoint=False)
