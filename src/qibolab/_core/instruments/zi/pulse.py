@@ -1,9 +1,10 @@
 """Conversion of qibolab sequences to LabOne Q operations."""
 
+import pickle
+
 import numpy as np
 from laboneq.dsl.experiment import PulseFunctional
 from laboneq.simple import Experiment, Section, pulse_library
-from pydantic import TypeAdapter
 
 from qibolab._core.components import Channel, Config, DcChannel, IqChannel
 from qibolab._core.identifier import ChannelId
@@ -27,12 +28,12 @@ Pulses = dict[tuple, PulseFunctional]
 
 
 @pulse_library.register_pulse_functional
-def qibolab_envelope(x, length, sampling_rate, envelope: dict, **_):
-    """Samples of the qibolab ``envelope`` at the points ``x``, in [-1, 1).
+def qibolab_envelope(x, length, sampling_rate, envelope: bytes, **_):
+    """Samples of the pickled qibolab ``envelope`` at the points ``x``, in [-1, 1).
 
     The envelope is sampled at the pulse's actual length, so that it can be swept.
     """
-    shape = TypeAdapter(Envelope).validate_python(envelope)
+    shape = pickle.loads(envelope)
     samples = round(length * sampling_rate)
     index = np.rint((x + 1) / 2 * samples).astype(int)
     return (shape.i(samples) + 1j * shape.q(samples))[index]
@@ -46,9 +47,15 @@ def waveform(pulses: Pulses, envelope: Envelope, duration: float) -> PulseFuncti
     """
     key = (envelope, duration)
     if key not in pulses:
+        # LabOne Q only accepts plain values and bytes as pulse parameters. Pickling
+        # keeps the envelope's own class, so envelopes defined outside qibolab (such as
+        # qibocal cryoscope's PaddedRectangular) work, whereas the JSON of the envelope
+        # can only be read back as one of qibolab's own envelopes.
+        # Limit: the envelope's class must be importable where LabOne Q samples it, i.e.
+        # a saved experiment can only be compiled where the defining package is installed.
         pulses[key] = qibolab_envelope(
             length=duration * NS,
-            envelope=envelope.model_dump(mode="json"),
+            envelope=pickle.dumps(envelope),
             can_compress=True,
         )
     return pulses[key]

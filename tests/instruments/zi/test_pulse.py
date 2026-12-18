@@ -1,5 +1,7 @@
 """Tests the LabOne Q pulses built from the qibolab envelopes."""
 
+from typing import Literal
+
 import numpy as np
 import pytest
 
@@ -17,10 +19,24 @@ from qibolab._core.pulses import (
     Rectangular,
     Snz,
 )
+from qibolab._core.pulses.envelope import BaseEnvelope
 
 SAMPLING_RATE = 2.0
 DURATION = 48
 SAMPLES = int(DURATION * SAMPLING_RATE)
+
+
+class Padded(BaseEnvelope):
+    """Envelope defined outside qibolab, as qibocal cryoscope's PaddedRectangular."""
+
+    kind: Literal["padded"] = "padded"
+    padding_samples: int
+
+    def i(self, samples: int) -> np.ndarray:
+        return np.concatenate(
+            [np.zeros(self.padding_samples), np.ones(samples - self.padding_samples)]
+        )
+
 
 ENVELOPES = [
     Rectangular(),
@@ -29,6 +45,7 @@ ENVELOPES = [
     GaussianSquare(risefall=10, sigma=4),
     Snz(t_idling=10, b_amplitude=0.3),
     Custom(i_=np.linspace(0, 1, SAMPLES), q_=np.linspace(1, 0, SAMPLES)),
+    Padded(padding_samples=7),
 ]
 
 
@@ -49,7 +66,8 @@ def sample(envelope, subslice=None) -> np.ndarray:
 @pytest.mark.parametrize("envelope", ENVELOPES, ids=lambda e: e.kind)
 def test_samples(envelope):
     """The functional pulse plays exactly the samples of the qibolab pulse."""
-    pulse = Pulse(duration=DURATION, amplitude=1.0, envelope=envelope)
+    # without validation, which rejects envelopes defined outside qibolab
+    pulse = Pulse.model_construct(duration=DURATION, amplitude=1.0, envelope=envelope)
     expected = pulse.i(SAMPLING_RATE) + 1j * pulse.q(SAMPLING_RATE)
     np.testing.assert_allclose(sample(envelope), expected)
     # LabOne Q may sample a part of the pulse only, when merging waveforms
