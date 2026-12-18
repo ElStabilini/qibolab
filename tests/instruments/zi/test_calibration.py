@@ -28,12 +28,12 @@ PROBE_LO = 6.8e9
 
 
 @pytest.fixture
-def channels(channels):
-    """Channels with the LO names from :func:`infer_los`."""
-    los = infer_los(CLUSTER)
-    for (qubit, is_probe), lo in los.items():
-        id = f"{qubit}/probe" if is_probe else f"{qubit}/drive"
-        channels[id] = channels[id].model_copy(update={"lo": lo})
+def channels(channels, qubits):
+    """Channels with the LO names from :func:`infer_los`, the ef drive's included."""
+    for (qubit, is_probe), lo in infer_los(CLUSTER).items():
+        q = qubits[qubit]
+        for id in [q.probe] if is_probe else [q.drive, *q.drive_extra.values()]:
+            channels[id] = channels[id].model_copy(update={"lo": lo})
     return channels
 
 
@@ -43,6 +43,7 @@ def configs(channels):
     for i in range(NQUBITS):
         q = f"q{i}"
         configs[f"{q}/drive"] = IqConfig(frequency=6.3e9 + i * 1e6)
+        configs[f"{q}/drive12"] = IqConfig(frequency=6.1e9 + i * 1e6)
         configs[f"{q}/probe"] = IqConfig(frequency=7.0e9 + i * 1e6)
         configs[f"{q}/acquisition"] = ZiAcquisitionConfig(
             delay=200, smearing=0, power_range=-30
@@ -67,7 +68,6 @@ def test_drive(channels, configs):
 
 def test_drive_extra_shares_lo(channels, configs):
     channels["q0/drive12"] = channels["q0/drive"]
-    configs["q0/drive12"] = IqConfig(frequency=6.1e9)
     calib = calibration(["q0/drive", "q0/drive12"], channels, INSTRUMENTS, configs)
     drive, drive12 = calib["q0/drive"], calib["q0/drive12"]
     assert drive.local_oscillator is drive12.local_oscillator
