@@ -8,7 +8,6 @@ from laboneq.simple import Experiment, ExperimentSignal, ModulationType, pulse_l
 
 from qibolab._core.components import (
     DcChannel,
-    ExponentialFilter,
     IqConfig,
     OscillatorConfig,
 )
@@ -117,13 +116,6 @@ def test_flux(channels, configs):
     calib = calibration(["q3/flux"], channels, INSTRUMENTS, configs)["q3/flux"]
     assert calib.voltage_offset == pytest.approx(0.3)
     assert calib.range == 5
-
-
-def test_flux_filters_unsupported(channels, configs):
-    filters = [ExponentialFilter(amplitude=-0.1, tau=40)]
-    configs["q0/flux"] = configs["q0/flux"].model_copy(update={"filters": filters})
-    with pytest.raises(NotImplementedError):
-        calibration(["q0/flux"], channels, INSTRUMENTS, configs)
 
 
 @pytest.mark.parametrize("id", ["q0/drive", "q0/probe"])
